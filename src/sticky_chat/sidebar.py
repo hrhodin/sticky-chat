@@ -58,6 +58,10 @@ SIDEBAR_TICK = 0.5          # the fallback where tmux cannot say "look again"
 SIDEBAR_BUSY = 0.5          # while output keeps coming, work this often at most
 
 
+SIDEBAR_AWAY = 2.0          # ... and in a tab in the background: it only has
+                            # to notice the agent stopping, not keep up with it
+
+
 
 SIDEBAR_FROZEN_TICK = 2.0   # while you are scrolled back through the history
 
@@ -1051,6 +1055,9 @@ def cmd_sidebar(args) -> int:
     ours = False                       # whether this turn is the clock's own
     last_pass = 0.0                    # when a full pass last cost tmux calls
     replace = True                     # ... and whether that is due again
+    away = False                       # a tab in the background: not drawn
+    busy = SIDEBAR_BUSY
+    stale = True                       # ... so placed again on arriving
 
     try:
         while True:
@@ -1071,7 +1078,7 @@ def cmd_sidebar(args) -> int:
                         (pane, "#{pane_id}\t#{pane_in_mode}\t#{window_active}"
                          "\t#{@sticky_send_at}\t#{@sticky_send_at_off}"
                          "\t#{@sticky_log}\t#{pane_width}x#{pane_height}"
-                         "\t#{@sticky_autocontinue}"),
+                         "\t#{@sticky_autocontinue}\t#{session_attached}"),
                         (self_pane, "#{pane_in_mode}\t#{window_offset_y}"),
                         (pane, VIEW_FORMAT))
                     mode, _, offset = raw.partition("\t")
@@ -1081,7 +1088,7 @@ def cmd_sidebar(args) -> int:
                         (pane, "#{pane_id}\t#{pane_in_mode}\t#{window_active}"
                          "\t#{@sticky_send_at}\t#{@sticky_send_at_off}"
                          "\t#{@sticky_log}\t#{pane_width}x#{pane_height}"
-                         "\t#{@sticky_autocontinue}"),
+                         "\t#{@sticky_autocontinue}\t#{session_attached}"),
                         (pane, VIEW_FORMAT))
             except RuntimeError:
                 break              # before 3.8, asking about a gone pane errors
@@ -1092,6 +1099,7 @@ def cmd_sidebar(args) -> int:
             stood, _, logging = stood.partition("\t")
             logging, _, size = logging.partition("\t")
             size, _, armed = size.partition("\t")
+            armed, _, attached = armed.partition("\t")
             logging, size = logging.strip(), size.strip()
             # Asked for in advance: how many more times this tab should say
             # `continue` when the agent stops of its own accord. Read every
@@ -1117,6 +1125,13 @@ def cmd_sidebar(args) -> int:
             deadline = 0.0 if struck else showing
             if alive.strip() != pane:
                 break
+            # A tab in the background still has to read its screen - that is
+            # how it knows the agent finished, hit a limit or is owed its
+            # `continue` - but nobody sees its notes, so it neither places
+            # nor draws them, and reads less often. Arriving wakes it, and
+            # the first pass there catches up. With nobody attached there is
+            # no tab in front, and every one stays drawn for whoever comes.
+            away = looking.strip() != "1" and attached.strip() not in ("", "0")
 
             # How much Claude has printed since you scrolled back. The view
             # holds still while you read, and tmux's scroll position does not
@@ -1190,7 +1205,9 @@ def cmd_sidebar(args) -> int:
             # at most every SIDEBAR_BUSY, and the settle pass afterwards does
             # it once more against the screen that has stopped moving.
             now = time.monotonic()
-            due = replace or not placed or now - last_placed >= SIDEBAR_BUSY
+            busy = SIDEBAR_AWAY if away else SIDEBAR_BUSY
+            due = (replace or (not placed and not away)
+                   or now - last_placed >= busy)
             if due:
                 try:
                     visible, top_abs, pane_h = pane_view(tm, pane, view)
@@ -1253,7 +1270,11 @@ def cmd_sidebar(args) -> int:
                     # second, and with a few hundred notes in the store the
                     # bill is most of a second.
                     seen_now = (screen, top_abs, pane_h)
-                    if replace or not placed or seen_now != placed_view:
+                    if away:
+                        stale = True
+                    elif (replace or stale or not placed
+                          or seen_now != placed_view):
+                        stale = False
                         placed = resolve(visible, top_abs, pane_h, notes,
                                          pane)
                         placed_view = seen_now
@@ -1261,7 +1282,9 @@ def cmd_sidebar(args) -> int:
 
             show_help = (not notes) if help_mode is None else help_mode
             hits: list[dict] = []
-            if show_help:
+            if away:
+                frame = []                      # nobody to draw it for
+            elif show_help:
                 # The clock goes on the help screen too. It is the one thing
                 # in here that acts while nobody is looking, so reading the
                 # keys should not be a way to stop hearing about it.
@@ -1308,7 +1331,9 @@ def cmd_sidebar(args) -> int:
                     scroll = moved
             shown = [h["id"] for h in hits]
             signature = (width, height, tuple(frame))
-            if signature != last_sig:
+            if away:
+                last_sig = None                 # drawn again on arriving
+            elif signature != last_sig:
                 draw(frame, width)
                 last_sig = signature
                 if self_pane:
@@ -1627,7 +1652,7 @@ def cmd_sidebar(args) -> int:
                         # once per line. Waiting here rather than at the foot
                         # of the loop is what keeps the tmux call out of it.
                         while True:
-                            left = last_pass + SIDEBAR_BUSY - time.monotonic()
+                            left = last_pass + busy - time.monotonic()
                             if left <= 0:
                                 break
                             ready, _, _ = select.select(

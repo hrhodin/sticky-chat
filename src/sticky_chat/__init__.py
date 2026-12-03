@@ -240,6 +240,7 @@ from .sidebar import (
     DISCOVER_WINDOW,
     HELP_SECTIONS,
     LOG_ROWS,
+    SIDEBAR_AWAY,
     SIDEBAR_BUSY,
     SIDEBAR_FROZEN_TICK,
     SIDEBAR_IDLE,

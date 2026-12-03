@@ -3438,7 +3438,7 @@ def cmd_fit(args) -> int:
         listing = tm.run("list-panes", "-a", "-F",
                          "#{pane_id}\t#{@sticky_role}\t#{@sticky_width}\t"
                          "#{window_zoomed_flag}\t#{pane_pid}\t#{pane_width}\t"
-                         "#{@sticky_log}\t#{window_id}")
+                         "#{@sticky_log}\t#{window_id}\t#{window_active}")
     except RuntimeError:
         return 0
     started = time.monotonic()
@@ -3452,13 +3452,19 @@ def cmd_fit(args) -> int:
     # nine processes and their two dozen tmux calls through a single-threaded
     # server at the same instant, which is most of the third of a second
     # between the click and the last sidebar drawing.
+    #
+    # A resize with no tab named wakes the tabs on screen and no others: a
+    # tab in the background draws nothing anyone sees, and is woken by
+    # arriving at it like any other. Waking all of them is what a move to a
+    # bigger monitor - or a laptop waking up - cost all at once.
     only = getattr(args, "wake", "") or ""
     for line in listing.splitlines():
-        parts = [*line.split("\t"), "", "", "", "", "", "", "", ""][:8]
+        parts = [*line.split("\t"), "", "", "", "", "", "", "", "", ""][:9]
         logging = logging or parts[6].strip()
         if parts[1] != "sidebar":
             continue
-        if not only or parts[7].strip() == only:
+        if (parts[7].strip() == only if only
+                else parts[8].strip() == "1"):
             woken.append(parts[4])
         if parts[3] == "1":
             continue

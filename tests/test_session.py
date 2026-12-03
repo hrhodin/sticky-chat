@@ -1782,3 +1782,47 @@ class TestReopeningOneRememberedTab:
                      "#{window_id}\t#{window_name}").splitlines()
         assert len(after) == before, after
         assert not [w for w in after if "already-open" in w]
+
+
+class TestOnlyTheTabInFrontDraws:
+    """Every tab whose agent printed placed and drew its notes twice a
+    second, seen or not, and a dozen tabs made the machine crawl. A tab in
+    the background now only reads its screen - for the done mark, a limit,
+    an armed `continue` - and catches up when you arrive."""
+
+    def test_a_tab_behind_draws_when_you_arrive(
+            self, tmux, run_sticky, class_project, class_windows,
+            attached_client):
+        project = class_project
+        pane = run_sticky("start", project, "--detach",
+                          "--agent-cmd", fake_claude(project)).strip()
+        class_windows.append(pane)
+        time.sleep(1.0)
+        window = tmux("display-message", "-p", "-t", pane,
+                      "#{window_id}").strip()
+        front = tmux("display-message", "-p", "-t", "sticky",
+                     "#{window_id}").strip()
+        assert window != front, "opened detached, so behind the one in front"
+        run_sticky("add", "--pane", pane, "--note", "a note behind",
+                   "--text", "hello from claude")
+        rows = Path(tmux("display-message", "-p", "-t", pane,
+                         "#{@sticky_store}").strip()) / "sidebar-rows.json"
+        tmux("respawn-pane", "-k", "-t", pane,
+             "sh -c 'printf \"hello from claude\\n\"; sleep 300'")
+        time.sleep(1.5)
+
+        def drawn():
+            try:
+                return json.loads(rows.read_text())["hits"]
+            except (OSError, ValueError, KeyError):
+                return []
+        assert not drawn(), "a tab nobody can see placed and drew its notes"
+
+        tmux("select-window", "-t", window)
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if drawn():
+                break
+            time.sleep(0.05)
+        tmux("select-window", "-t", front)
+        assert drawn(), "arriving at the tab never drew it"
