@@ -3043,3 +3043,62 @@ class TestCtrlZDoesNotFreezeATab:
     def test_the_way_out_it_names_is_still_tmuxs_own(self, sticky):
         assert not re.search(r"^(un)?bind C-z", sticky.CONFIG_TEMPLATE,
                              re.MULTILINE)
+
+
+class TestOneReloadAtATime:
+    """Two reloads at once each killed the same old sidebar and each opened
+    a new one, so every tab ended up with two or three. Seen on a dozen
+    tabs, where one reload took minutes and the key got pressed again."""
+
+    class FakeTmux:
+        socket = "test-reload"
+
+        def __init__(self, panes):
+            self.panes, self.calls = panes, []
+
+        def server_running(self):
+            return True
+
+        def run(self, *args):
+            self.calls.append(args)
+            return self.panes if args[0] == "list-panes" else ""
+
+        def ok(self, *args):
+            self.calls.append(args)
+            return True
+
+    def reload(self, sticky, monkeypatch, tm, opened):
+        monkeypatch.setattr(sticky.commands, "Tmux", lambda socket: tm)
+        monkeypatch.setattr(sticky.commands, "write_config", lambda b: "cfg")
+        monkeypatch.setattr(sticky.commands, "install_hooks", lambda tm: True)
+        monkeypatch.setattr(sticky.commands, "open_sidebar",
+                            lambda tm, b, pane, *a: opened.append(pane))
+        return sticky.cmd_reload(argparse.Namespace(socket=None, quiet=True))
+
+    def test_every_sidebar_of_a_tab_goes_and_one_comes_back(self, sticky,
+                                                           monkeypatch):
+        panes = ("%0\tclaude\t%3\t/p\t34\t\n"
+                 "%1\tsidebar\t%0\t/p\t34\t\n"
+                 "%2\tsidebar\t%0\t/p\t34\t\n"
+                 "%3\tsidebar\t%0\t/p\t34\t\n")
+        tm, opened = self.FakeTmux(panes), []
+        assert self.reload(sticky, monkeypatch, tm, opened) == 0
+        killed = [c[2] for c in tm.calls if c[0] == "kill-pane"]
+        assert sorted(killed) == ["%1", "%2", "%3"]
+        assert opened == ["%0"]
+
+    def test_a_second_reload_leaves_the_first_to_it(self, sticky,
+                                                    monkeypatch, tmp_path):
+        tm, opened = self.FakeTmux("%0\tclaude\t%1\t/p\t34\t\n"), []
+        monkeypatch.setattr(sticky.commands.tempfile, "gettempdir",
+                            lambda: str(tmp_path))
+        name = f"sticky-reload-{os.getuid()}-{tm.socket}.lock"
+        import fcntl
+        with open(tmp_path / name, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            assert self.reload(sticky, monkeypatch, tm, opened) == 0
+        assert opened == [] and not any(c[0] == "kill-pane"
+                                        for c in tm.calls)
+        assert any("already running" in " ".join(c) for c in tm.calls)
+        self.reload(sticky, monkeypatch, tm, opened)
+        assert opened == ["%0"], "and once it is done, the next one runs"

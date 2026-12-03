@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -2003,6 +2004,33 @@ def cmd_reload(args) -> int:
     loop to use while working on sticky itself.
     """
     tm = Tmux(args.socket)
+    # One at a time. A reload of a dozen tabs on a busy machine took minutes,
+    # so the key got pressed again - and two reloads each read the same list
+    # of sidebars, each killed the same old one and each opened a new one,
+    # which left every tab with two or three. Per server, under the system's
+    # temporary directory: the lock goes with the process that holds it.
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", tm.socket)
+    lock_path = os.path.join(tempfile.gettempdir(),
+                             f"sticky-reload-{os.getuid()}-{name}.lock")
+    lock = open(lock_path, "w")  # noqa: SIM115 - held to the end, on purpose
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        said = "sticky: a reload is already running; it restarts every sidebar"
+        if args.quiet:
+            # From the key, where printing would open the pane's output view.
+            tm.ok("display-message", said)
+        else:
+            print(said)
+        return 0
+    try:
+        return reload_locked(tm, args)
+    finally:
+        lock.close()
+
+
+def reload_locked(tm: Tmux, args) -> int:
     config = write_config(self_path())
     if not tm.server_running():
         if not args.quiet:
@@ -2016,15 +2044,20 @@ def cmd_reload(args) -> int:
     rows = [(line.split("\t") + [""] * 6)[:6]
             for line in tm.run("list-panes", "-a", "-F", fields).splitlines()
             if line.strip()]
-    sidebars = {row[2]: row for row in rows if row[1] == "sidebar"}
+    # Every sidebar a tab has, not one of them: a tab that somehow came by
+    # two - two reloads at once did it - is put right by the next reload
+    # instead of keeping the spare for good.
+    sidebars: dict[str, list[list[str]]] = {}
+    for row in rows:
+        if row[1] == "sidebar":
+            sidebars.setdefault(row[2], []).append(row)
 
     restarted = 0
     for row in rows:
         pane, role, _partner, project, width, store = row
         if role != "claude":
             continue
-        old = sidebars.get(pane)
-        if old:
+        for old in sidebars.get(pane, []):
             width = width or old[4]
             store = store or old[5]
             project = project or old[3]
