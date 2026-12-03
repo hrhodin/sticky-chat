@@ -3076,7 +3076,9 @@ class TestOneReloadAtATime:
         return sticky.cmd_reload(argparse.Namespace(socket=None, quiet=True))
 
     def test_every_sidebar_of_a_tab_goes_and_one_comes_back(self, sticky,
-                                                           monkeypatch):
+                                                           monkeypatch,
+                                                           tmp_path):
+        monkeypatch.setattr(sticky.store, "STATE_HOME", str(tmp_path))
         panes = ("%0\tclaude\t%3\t/p\t34\t\n"
                  "%1\tsidebar\t%0\t/p\t34\t\n"
                  "%2\tsidebar\t%0\t/p\t34\t\n"
@@ -3090,9 +3092,8 @@ class TestOneReloadAtATime:
     def test_a_second_reload_leaves_the_first_to_it(self, sticky,
                                                     monkeypatch, tmp_path):
         tm, opened = self.FakeTmux("%0\tclaude\t%1\t/p\t34\t\n"), []
-        monkeypatch.setattr(sticky.commands.tempfile, "gettempdir",
-                            lambda: str(tmp_path))
-        name = f"sticky-reload-{os.getuid()}-{tm.socket}.lock"
+        monkeypatch.setattr(sticky.store, "STATE_HOME", str(tmp_path))
+        name = f"reload-{tm.socket}.lock"
         import fcntl
         with open(tmp_path / name, "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -3102,3 +3103,41 @@ class TestOneReloadAtATime:
         assert any("already running" in " ".join(c) for c in tm.calls)
         self.reload(sticky, monkeypatch, tm, opened)
         assert opened == ["%0"], "and once it is done, the next one runs"
+
+
+class TestASpareSidebarClosesItself:
+    """Whatever made it. The agent pane names its one sidebar, and one it
+    no longer names - while the one it does is alive and points back - is
+    a spare."""
+
+    class FakeTmux:
+        def __init__(self, options):
+            self.options = options
+
+        def option(self, pane, name):
+            return self.options.get((pane, name), "")
+
+    def tab(self, named="%3"):
+        return self.FakeTmux({
+            ("%0", "@sticky_partner"): named,
+            ("%3", "@sticky_role"): "sidebar",
+            ("%3", "@sticky_partner"): "%0",
+            ("%1", "@sticky_role"): "sidebar",
+            ("%1", "@sticky_partner"): "%0",
+        })
+
+    def test_one_the_tab_no_longer_names_is_spare(self, sticky):
+        assert sticky.spare_sidebar(self.tab(), "%1", "%0")
+
+    def test_the_one_it_names_stays(self, sticky):
+        assert not sticky.spare_sidebar(self.tab(), "%3", "%0")
+
+    def test_a_tab_naming_a_pane_that_is_gone_keeps_what_it_has(self,
+                                                                 sticky):
+        """Mid-change, or the named one died: never two sidebars closing
+        on each other's account and leaving none."""
+        assert not sticky.spare_sidebar(self.tab(named="%9"), "%1", "%0")
+        assert not sticky.spare_sidebar(self.tab(named=""), "%1", "%0")
+
+    def test_outside_tmux_it_cannot_tell_and_stays(self, sticky):
+        assert not sticky.spare_sidebar(self.tab(), "", "%0")

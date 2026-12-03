@@ -92,6 +92,7 @@ from .store import (
     launched_as,
     names_a_session,
     open_store,
+    private_dir,
     record_window,
     resolve_project,
     session_dir,
@@ -2007,11 +2008,14 @@ def cmd_reload(args) -> int:
     # One at a time. A reload of a dozen tabs on a busy machine took minutes,
     # so the key got pressed again - and two reloads each read the same list
     # of sidebars, each killed the same old one and each opened a new one,
-    # which left every tab with two or three. Per server, under the system's
-    # temporary directory: the lock goes with the process that holds it.
+    # which left every tab with two or three. Per server, and beside the
+    # rest of sticky's state rather than in $TMPDIR: a key binding runs with
+    # the tmux server's environment and a shell with its own, and the two
+    # need not agree on where temporary files go. The lock itself goes with
+    # the process holding it, so a reload that died leaves nothing to clear.
     name = re.sub(r"[^A-Za-z0-9_.-]", "-", tm.socket)
-    lock_path = os.path.join(tempfile.gettempdir(),
-                             f"sticky-reload-{os.getuid()}-{name}.lock")
+    lock_path = os.path.join(private_dir(os.path.dirname(windows_dir())),
+                             f"reload-{name}.lock")
     lock = open(lock_path, "w")  # noqa: SIM115 - held to the end, on purpose
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

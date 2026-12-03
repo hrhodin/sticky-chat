@@ -264,6 +264,7 @@ from .sidebar import (
     note_bullet,
     note_style,
     say_to,
+    spare_sidebar,
     still_limited,
     to_log,
     typing_through,

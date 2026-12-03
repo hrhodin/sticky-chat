@@ -839,6 +839,26 @@ def draw(frame: list[str], width: int):
     sys.stdout.flush()
 
 
+def spare_sidebar(tm: Tmux, me: str, partner: str) -> bool:
+    """True when another sidebar is the one this tab counts as its own.
+
+    A tab is one agent and one sidebar, and the agent pane names which:
+    `open_sidebar` writes the newest into its `@sticky_partner`. A sidebar
+    the agent no longer names, while the one it does name is alive and
+    pointing back, is a spare - two reloads at once left a dozen tabs with
+    two or three of them - and closes itself. Anything less certain is
+    left alone: a partner gone, or naming a pane that is not a sidebar of
+    this tab, is a tab in the middle of changing, not a spare.
+    """
+    if not me:
+        return False
+    named = tm.option(partner, "@sticky_partner")
+    if not named or named == me:
+        return False
+    return (tm.option(named, "@sticky_role") == "sidebar"
+            and tm.option(named, "@sticky_partner") == partner)
+
+
 def cmd_sidebar(args) -> int:
     tm = Tmux(args.socket)
     pane = args.pane
@@ -877,6 +897,7 @@ def cmd_sidebar(args) -> int:
     # date, rather than closing tabs to get a stripe in the status line.
     tm.ok("set-option", "-w", "-t", pane, "@sticky_mark", agent.mark)
     touched = 0.0
+    spare_checked = time.monotonic()     # see `spare_sidebar`
 
     # Which conversation the agent chose for itself, where choosing it was
     # never ours to do. The sidebar does this because it is the only thing
@@ -955,14 +976,27 @@ def cmd_sidebar(args) -> int:
     os.set_blocking(wake_w, False)
     signal.signal(signal.SIGUSR1, lambda *_: None)
 
+    def let_go() -> None:
+        """Take this pid off the panes - where it is still this one's.
+
+        A sidebar going away is often not the last word on its tab: reload
+        kills the old one while the new one starts, and a spare closes
+        beside the one that stays. Either way the agent pane may already
+        name the other sidebar, and clearing that would leave it never
+        woken again - tabs that only drew when something else happened to
+        poke them.
+        """
+        for owner in (pane, self_pane):
+            if owner and tm.option(owner, "@sticky_sidebar_pid") == str(
+                    os.getpid()):
+                tm.ok("set-option", "-p", "-u", "-t", owner,
+                      "@sticky_sidebar_pid")
+
     def hangup(*_):
         # Killed with the pane rather than closed: the finally below will not
         # run, so the pid has to be taken off the panes here or it outlives
         # the process that owns it.
-        for owner in (pane, self_pane):
-            if owner:
-                tm.ok("set-option", "-p", "-u", "-t", owner,
-                      "@sticky_sidebar_pid")
+        let_go()
         os._exit(0)
 
     signal.signal(signal.SIGHUP, hangup)
@@ -1477,6 +1511,14 @@ def cmd_sidebar(args) -> int:
                 last_mtime = -1.0
                 last_sig = None
 
+            if now - spare_checked > 60:
+                # A minute, and never sooner: `open_sidebar` names the new
+                # pane on the agent's a moment after the split, and a new
+                # sidebar asking in that moment would read itself as spare.
+                spare_checked = now
+                if spare_sidebar(tm, self_pane or "", pane):
+                    tm.ok("kill-pane", "-t", self_pane)
+                    break
             if session_id and now - touched > 60:
                 # Still open, as of now - and where it is sitting, so that a
                 # set put back by `resume` comes back in the order it sat in.
@@ -1704,10 +1746,7 @@ def cmd_sidebar(args) -> int:
         # Nothing must be left pointing at this process: the pid outlives it
         # in the option, the system reuses pids, and what the hooks send is
         # SIGUSR1 - fatal to anything that did not ask for it.
-        for owner in (pane, self_pane):
-            if owner:
-                tm.ok("set-option", "-p", "-u", "-t", owner,
-                      "@sticky_sidebar_pid")
+        let_go()
         signal.set_wakeup_fd(-1)
         sys.stdout.write("\x1b[?25h\x1b[0m")
         sys.stdout.flush()
