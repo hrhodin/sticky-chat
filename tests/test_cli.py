@@ -1792,11 +1792,18 @@ class Pane:
     keyboard - so the whole of what it does is visible in a list of calls.
     """
 
-    def __init__(self):
+    def __init__(self, screens=()):
         self.calls = []
+        self.screens = list(screens)  # what each look at the pane sees
 
     def ok(self, *words):
         self.calls.append(words)
+
+    def fmt(self, pane, template):
+        return "40"
+
+    def capture(self, pane, start, end, joined=False):
+        return self.screens.pop(0) if self.screens else []
 
     def typed(self):
         """The words sent to the agent, in order."""
@@ -3141,3 +3148,107 @@ class TestASpareSidebarClosesItself:
 
     def test_outside_tmux_it_cannot_tell_and_stays(self, sticky):
         assert not sticky.spare_sidebar(self.tab(), "", "%0")
+
+
+RULE = "\u2500" * 60
+
+
+class TestASwallowedEnterIsPressedAgain:
+    """Codex reads an Enter that follows a burst of typed characters as one
+    more line of the paste. Over ssh to a slower machine that was every
+    send: the notes sat in its box, and even an Enter pressed by hand did
+    nothing until a key had been typed first."""
+
+    def box(self, *rows):
+        return ["  some answer above", RULE, *rows, RULE, "  model · cwd"]
+
+    def test_the_input_box_is_what_lies_between_the_last_two_rules(
+            self, sticky):
+        screen = ["old", RULE, "  an old turn", RULE, "x",
+                  *self.box("\u203a typed here")]
+        assert sticky.input_box(screen) == ["\u203a typed here"]
+
+    def test_a_screen_without_a_box_is_left_alone(self, sticky):
+        assert sticky.input_box(["just", "text"]) == []
+        assert not sticky.still_typed(["just", "text"], "text")
+
+    def test_text_still_in_the_box_is_not_sent(self, sticky):
+        text = "> a quote\n\nthe note that goes with it, a long one"
+        screen = self.box("\u203a > a quote", "", "  the note that goes",
+                          "  with it, a long one")
+        assert sticky.still_typed(screen, text)
+
+    def test_an_empty_box_after_the_answer_began_is_sent(self, sticky):
+        text = "the note that goes with it"
+        screen = ["\u203a the note that goes with it", "\u2022 Working",
+                  *self.box("\u203a Ask Codex to do anything")]
+        assert not sticky.still_typed(screen, text)
+
+    def test_a_folded_paste_counts_as_still_there(self, sticky):
+        screen = self.box("\u203a [Pasted Content 1520 chars]")
+        assert sticky.still_typed(screen, "anything at all")
+
+    def test_it_types_a_key_and_presses_again(self, sticky, monkeypatch):
+        monkeypatch.setattr(sticky.sidebar.time, "sleep", lambda s: None)
+        stuck = self.box("\u203a the note")
+        pane = Pane([stuck, self.box("\u203a ")])
+        assert sticky.press_enter(pane, "%1", "the note")
+        assert pane.typed() == ["Enter", "Space", "BSpace", "Enter"]
+
+    def test_it_gives_up_after_a_few(self, sticky, monkeypatch):
+        monkeypatch.setattr(sticky.sidebar.time, "sleep", lambda s: None)
+        stuck = self.box("\u203a the note")
+        pane = Pane([stuck] * 5)
+        assert not sticky.press_enter(pane, "%1", "the note")
+        assert pane.typed().count("Enter") == 1 + sticky.SEND_TRIES
+
+
+class TestCopyingOverSsh:
+    """On a Linux box reached by ssh, C-c in the note prompt copied
+    nothing: xclip there has no display. The clipboard that matters is the
+    one on the machine you type at, and tmux reaches it by OSC 52."""
+
+    def run_with(self, sticky, monkeypatch, command, ssh):
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(argv)
+            if argv[0] != "tmux" and command == "broken":
+                raise OSError("no display")
+            return subprocess.CompletedProcess(argv, 0)
+        monkeypatch.setattr(sticky.clipboard.subprocess, "run", fake_run)
+        monkeypatch.setattr(sticky.clipboard, "clipboard_command",
+                            lambda: None if command is None else ["xclip"])
+        if ssh:
+            monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 22 10.0.0.2 22")
+        else:
+            monkeypatch.delenv("SSH_CONNECTION", raising=False)
+        copied = sticky.to_clipboard("a quote", "/tmp/s", "/dev/pts/9")
+        return copied, calls
+
+    def test_without_a_clipboard_command_tmux_carries_it(
+            self, sticky, monkeypatch):
+        copied, calls = self.run_with(sticky, monkeypatch, None, False)
+        assert copied
+        assert calls == [["tmux", "-S", "/tmp/s", "load-buffer", "-w",
+                          "-t", "/dev/pts/9", "-"]]
+
+    def test_a_failing_command_falls_back_to_tmux(self, sticky, monkeypatch):
+        copied, calls = self.run_with(sticky, monkeypatch, "broken", False)
+        assert copied and calls[-1][0] == "tmux"
+
+    def test_over_ssh_both(self, sticky, monkeypatch):
+        """xclip may well work - on the far machine's display."""
+        copied, calls = self.run_with(sticky, monkeypatch, "xclip", True)
+        assert copied and [c[0] for c in calls] == ["xclip", "tmux"]
+
+    def test_at_the_machine_itself_the_command_is_enough(
+            self, sticky, monkeypatch):
+        copied, calls = self.run_with(sticky, monkeypatch, "xclip", False)
+        assert copied and calls == [["xclip"]]
+
+    def test_tmux_passes_copies_on_from_inside_its_panes(self, sticky):
+        """A tmux over ssh in one of these tabs sends its copy to this one;
+        `external`, tmux's default, would drop it."""
+        assert "set -s set-clipboard on" in sticky.CONFIG_TEMPLATE
+        assert "tmux*:clipboard" in sticky.CONFIG_TEMPLATE

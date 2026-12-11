@@ -58,8 +58,10 @@ Start it with `sticky-chat` (or shorthands `sticky claude`)  and possible argume
 
 If tmux is missing: `brew install tmux` on macOS, `apt install tmux` or
 `dnf install tmux` on Linux. Copying to the system clipboard uses `pbcopy`,
-`wl-copy`, `xclip` or `xsel`, whichever is present; without one the copy
-keys fill tmux's own paste buffer instead.
+`wl-copy`, `xclip` or `xsel`, whichever is present. Over ssh, or without
+one of those, tmux sends the copy to the terminal you are typing at (OSC 52),
+so it reaches your laptop's clipboard; this needs a terminal that accepts it,
+as Ghostty, iTerm2, kitty and WezTerm do.
 
 **Over ssh**, tmux needs a terminfo entry for your `$TERM` before it will
 start, and a terminal that ships its own — Ghostty, kitty, WezTerm — has none

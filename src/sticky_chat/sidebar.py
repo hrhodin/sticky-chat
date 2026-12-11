@@ -135,6 +135,70 @@ AUTO_FOREVER = -1
 AUTO_WORKED = 1.0
 
 
+# What the agents draw their input box between: a rule above and a rule
+# below, Claude and Codex alike.
+RULE_CHARS = frozenset("\u2500\u2501\u2550\u256d\u256e\u2570\u256f")
+SEND_TRIES = 2              # how often a swallowed Enter is pressed again
+
+
+def input_box(lines: list[str]) -> list[str]:
+    """The rows between the last two rules on the screen: the input box.
+
+    Empty when there are not two, which is a screen this cannot read - and
+    so one where nothing is pressed again.
+    """
+    rules = [i for i, line in enumerate(lines)
+             if len(line.strip()) >= 10
+             and set(line.strip()) <= RULE_CHARS]
+    if len(rules) < 2:
+        return []
+    return lines[rules[-2] + 1:rules[-1]]
+
+
+def still_typed(lines: list[str], text: str) -> bool:
+    """Whether `text` is still sitting in the input box, not yet sent.
+
+    Compared without whitespace, because the box wraps and indents what it
+    holds, and by the end of the text, which is what a box too small for
+    all of it shows. A paste folded into a placeholder counts as there.
+    """
+    box = "".join("".join(line.split()) for line in input_box(lines))
+    if not box:
+        return False
+    if "[Pasted" in box:
+        return True
+    tail = "".join(text.split())[-20:]
+    return bool(tail) and tail in box
+
+
+def press_enter(tm: Tmux, pane: str, text: str) -> bool:
+    """Press Enter to send `text`, and again if it is still in the box.
+
+    Codex takes characters that arrive fast as a paste, and an Enter right
+    after a paste as one more line of it - so over a slow link the Enter
+    that should have sent the notes became a newline under them, and even
+    an Enter pressed by hand did nothing until a key had been typed first.
+    That is what this does when the text has not gone: type a space, take
+    it back, and press Enter again.
+    """
+    tm.ok("send-keys", "-t", pane, "Enter")
+    for _ in range(SEND_TRIES):
+        time.sleep(0.5)
+        try:
+            height = int(tm.fmt(pane, "#{pane_height}") or 0)
+            lines = tm.capture(pane, 0, height - 1)
+        except (RuntimeError, ValueError):
+            return True
+        if not still_typed(lines, text):
+            return True
+        tm.ok("send-keys", "-t", pane, "Space")
+        time.sleep(0.15)
+        tm.ok("send-keys", "-t", pane, "BSpace")
+        time.sleep(0.15)
+        tm.ok("send-keys", "-t", pane, "Enter")
+    return False
+
+
 def say_to(tm: Tmux, pane: str, word: str) -> None:
     """Type one word at the agent and press Enter.
 
@@ -147,7 +211,7 @@ def say_to(tm: Tmux, pane: str, word: str) -> None:
     tm.ok("send-keys", "-X", "-t", pane, "cancel")
     tm.ok("send-keys", "-t", pane, "-l", word)
     time.sleep(0.15)                    # let the agent take the word in
-    tm.ok("send-keys", "-t", pane, "Enter")
+    press_enter(tm, pane, word)
 
 
 def carry_on(tm: Tmux, pane: str, left: int, screen: str,

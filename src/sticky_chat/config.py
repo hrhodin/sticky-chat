@@ -144,6 +144,17 @@ set -g history-limit 200000
 set -g mouse on
 set -s extended-keys on
 set -g focus-events on
+# Copying reaches the clipboard of the terminal you are sitting at, by the
+# escape sequence (OSC 52) tmux sends it - the only clipboard there is over
+# ssh, where xclip on the far machine has no display to write to. tmux only
+# sends it to a terminal it believes can take it, and believes that of
+# xterm* alone: ssh in from a tab of another tmux - sticky on the laptop -
+# and the terminal is that tmux, and the copy went nowhere. `on` rather than
+# the default `external` is the other half: it lets what runs in a pane set
+# the clipboard too, which is how a tmux on the far side of an ssh in one of
+# these tabs reaches it - and Claude's own /copy.
+set -s set-clipboard on
+set -as terminal-features ",tmux*:clipboard,screen*:clipboard,xterm-ghostty:clipboard"
 set -g base-index 1
 setw -g mode-keys vi
 # The status bar borrows the terminal's own background and foreground rather

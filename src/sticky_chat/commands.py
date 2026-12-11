@@ -80,7 +80,7 @@ from .sandbox import (
     unreachable,
     warm_up,
 )
-from .sidebar import AUTO_FOREVER, AUTO_STEP
+from .sidebar import AUTO_FOREVER, AUTO_STEP, press_enter
 from .store import (
     Store,
     agent_of,
@@ -228,7 +228,8 @@ def cmd_add(args) -> int:
         die("empty selection, nothing to annotate")
     # Selecting is copying, the way it is everywhere else: a drag over Claude
     # reaches the clipboard whether or not it turns into a note.
-    to_clipboard(quote)
+    to_clipboard(quote, getattr(args, "socket", "") or "",
+                 getattr(args, "client", "") or "")
 
     pane = args.pane
     agent = agent_of(tm, pane)
@@ -405,7 +406,8 @@ def cmd_note(args) -> int:
         subprocess.run(send, capture_output=True, text=True)
         return done(False)
     if outcome == "copy":                  # the selection was the point
-        to_clipboard(note["quote"])
+        to_clipboard(note["quote"], getattr(args, "socket", "") or "",
+                     getattr(args, "client", "") or "")
         if not args.edit:
             store.remove(args.id)
         return done(False)
@@ -653,7 +655,7 @@ def cmd_commit(args) -> int:
             tm.ok("delete-buffer", "-b", "sticky")
             if args.send:
                 time.sleep(0.15)      # let Claude take the bracketed paste in
-                tm.run("send-keys", "-t", target, "Enter")
+                press_enter(tm, target, text)
             # Either way you end up at the prompt it went to, which is
             # where the answer is going to appear - another tab included.
             tm.ok("select-pane", "-t", target)
