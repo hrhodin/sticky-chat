@@ -226,10 +226,14 @@ def cmd_add(args) -> int:
     quote = quote.rstrip("\n")
     if not quote.strip():
         die("empty selection, nothing to annotate")
-    # Selecting is copying, the way it is everywhere else: a drag over Claude
-    # reaches the clipboard whether or not it turns into a note.
-    to_clipboard(quote, getattr(args, "socket", "") or "",
-                 getattr(args, "client", "") or "")
+    # Into tmux's buffer, for middle-click, and no further: the bindings
+    # pipe the selection here rather than copy it, so the system clipboard
+    # is only ever reached by C-c.
+    if getattr(args, "socket", None):
+        try:
+            tm.run("load-buffer", "-", input_text=quote)
+        except RuntimeError:
+            pass
 
     pane = args.pane
     agent = agent_of(tm, pane)
@@ -267,8 +271,8 @@ def cmd_add(args) -> int:
                               rel_start - 1)
         landmark = find_landmark(lookback, agent)
 
-        # A mouse drag over your own prompt is a plain copy: the text is in
-        # the paste buffer already, so there is nothing left to do.
+        # A mouse drag over your own prompt is a plain selection: the text
+        # is in the paste buffer already, so there is nothing left to do.
         if args.auto and in_prompt_box(ey, cursor_abs, agent):
             leave_copy_mode(tm, pane, args)
             return 0

@@ -243,16 +243,34 @@ class TestGeneratedConfig:
         assert len(mouse) == 2
         assert all("--auto" in line for line in mouse)
 
-    def test_dragging_in_the_sidebar_reaches_the_clipboard(self, config):
-        # Over Claude a drag may become a note, so it leaves the clipboard
-        # alone; in the sidebar copying is the only thing a drag can mean.
-        drags = [line for line in config
-                 if line.startswith("bind -T copy-mode")
-                 and "MouseDragEnd1Pane" in line]
-        assert len(drags) == 2
-        for line in drags:
-            sidebar_branch = line.rsplit("} {", 1)[-1]
-            assert "copy-pipe-no-clear \"" in sidebar_branch
+    def test_selecting_never_reaches_the_clipboard(self, config):
+        """Only C-c does. tmux's copy commands send what they copy to the
+        terminal's clipboard too, so a drag or N must not use one."""
+        selecting = [line for line in config
+                     if line.startswith("bind -T copy-mode")
+                     and ("MouseDragEnd1Pane" in line or " N {" in line)]
+        assert len(selecting) == 4
+        for line in selecting:
+            assert "copy-pipe" not in line and "copy-selection" not in line
+            assert "pipe-no-clear" in line
+
+    def test_a_drag_outside_the_agent_still_fills_the_paste_buffer(
+            self, config):
+        """For middle-click, which pastes tmux's buffer and nothing else."""
+        for line in config:
+            if line.startswith("bind -T copy-mode") and \
+                    "MouseDragEnd1Pane" in line:
+                assert "load-buffer -\"" in line.rsplit("} {", 1)[-1]
+
+    def test_c_c_copies_a_selection_and_leaves_without_one(self, config):
+        keys = [line for line in config
+                if line.startswith("bind -T copy-mode") and " C-c " in line]
+        assert len(keys) == 2
+        for line in keys:
+            copy, leave = line.split("} {")
+            assert "#{selection_present}" in copy
+            assert "copy-pipe-no-clear" in copy
+            assert "cancel" in leave
 
     def test_the_keyboard_always_makes_a_note(self, config):
         typed = [line for line in config

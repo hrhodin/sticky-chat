@@ -202,16 +202,22 @@ set -g status-left-length 20
 set -g status-right-length 200
 set -g status-right "#{?@sticky_new,#[reverse] \u2193 #{@sticky_new}#{?#{e|>:#{e|-:#{client_width},#{e|*:#{session_windows},12}},95}, new output rows below, below} #[default]  ,}#[bold]C-g s#[default] send  #[bold]C-g c#[default] new tab  #[bold]C-g n#[default] next  #[bold]C-g w#[default] tabs  #[bold]C-g d#[default] detach  #{?window_bigger,[+#{window_offset_y} rows] ,}"
 
-# selection -> note. no-clear keeps copy mode and the highlight, so a note
+# selection -> note. Piped rather than copied: a selection reaches the
+# clipboard when you ask for it with C-c, and not before - tmux's copy
+# commands send what they copy to the terminal's clipboard as well.
+# no-clear keeps copy mode and the highlight, so a note
 # taken while scrolled back leaves you where you were reading;
 # stop-selection finishes the selection off so the mouse stops dragging it
 # about; `sticky add` drops out of copy mode when you were at the bottom.
-bind -T copy-mode-vi N { send -X copy-pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}'" ; send -X stop-selection }
-bind -T copy-mode    N { send -X copy-pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}'" ; send -X stop-selection }
+bind -T copy-mode-vi N { send -X pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}'" ; send -X stop-selection }
+bind -T copy-mode    N { send -X pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}'" ; send -X stop-selection }
 
-# y puts the live selection on the system clipboard and keeps it up. The
-# the prompt's C-c only covers the selection that opened it; this is for
-# afterwards, for the sidebar, and for selections that never became notes.
+# C-c puts the live selection on the system clipboard and keeps it up, the
+# way it does in every other program - and nothing else does it on its own.
+# The note prompt's C-c only covers the selection that opened it; this is
+# for afterwards, for the sidebar, and for selections that never became
+# notes. Without a selection C-c leaves copy mode, as tmux's own key did.
+# y does the same, for a vi hand.
 # `v` begins a selection, which is what the docs and the sidebar's own help
 # have always said and what a vi user expects. tmux's own copy-mode-vi gives
 # `v` to rectangle-toggle and puts begin-selection on Space - and Space is a
@@ -221,6 +227,8 @@ bind -T copy-mode-vi v send -X begin-selection
 bind -T copy-mode    v send -X begin-selection
 bind -T copy-mode-vi y send -X copy-pipe-no-clear "@CLIP@"
 bind -T copy-mode    y send -X copy-pipe-no-clear "@CLIP@"
+bind -T copy-mode-vi C-c if -F '#{selection_present}' { send -X copy-pipe-no-clear "@CLIP@" } { send -X cancel }
+bind -T copy-mode    C-c if -F '#{selection_present}' { send -X copy-pipe-no-clear "@CLIP@" } { send -X cancel }
 
 # And the same on M-c, which is how a Mac's command-C can reach here.
 # Command is not a modifier tmux ever sees: macOS terminals consume it and
@@ -258,12 +266,12 @@ bind -T root M-c if -F '#{==:#{@sticky_role},note}' { send-keys C-c } { if -F '#
 # always means and the shell is right there to undo it.
 bind -T root C-z if -F '#{&&:#{==:#{@sticky_role},claude},#{!=:#{@sticky_agent},shell}}' { display-message "sticky: C-z would freeze the agent. C-g C-z backgrounds sticky, C-g d detaches" } { send-keys C-z }
 
-# Dragging in the sidebar has no other purpose than copying, so it goes
-# straight to the system clipboard; over Claude a drag might become a note,
-# which is why that side does not touch the clipboard on its own.
+# A drag only selects: the system clipboard waits for C-c. It does fill
+# tmux's own buffer, which is what middle-click pastes - the X11 habit of
+# a selection being there to paste without having been copied.
 # Mouse drag release in the Claude pane opens the note prompt. --auto is what
 # makes the gesture forgiving: a drag that reaches into the prompt box is
-# taken as a plain copy, since that is your own half-written message. N above
+# taken as a plain selection, since that is your own half-written message. N above
 # has no --auto, so the keyboard always makes a note.
 # Middle-click pastes the last selection, the way it does in an X11
 # terminal. tmux binds this itself in the root table and almost gets it
@@ -284,8 +292,8 @@ bind -T copy-mode    MouseDown2Pane if -F '#{||:#{alternate_on},#{mouse_any_flag
 bind -T copy-mode-vi MouseDown2Pane if -F '#{||:#{alternate_on},#{mouse_any_flag}}' { send -X cancel ; send-keys -M } { send -X cancel ; paste-buffer -p }
 bind -T root MouseDown2Pane if -F '#{==:#{@sticky_role},sidebar}' '' { select-pane -t = ; if -F '#{||:#{alternate_on},#{mouse_any_flag}}' { send-keys -M } { paste-buffer -p } }
 
-bind -T copy-mode-vi MouseDragEnd1Pane if -F '#{==:#{@sticky_role},claude}' { send -X copy-pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}' --auto" ; send -X stop-selection } { send -X copy-pipe-no-clear "@CLIP@" ; send -X stop-selection }
-bind -T copy-mode    MouseDragEnd1Pane if -F '#{==:#{@sticky_role},claude}' { send -X copy-pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}' --auto" ; send -X stop-selection } { send -X copy-pipe-no-clear "@CLIP@" ; send -X stop-selection }
+bind -T copy-mode-vi MouseDragEnd1Pane if -F '#{==:#{@sticky_role},claude}' { send -X pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}' --auto" ; send -X stop-selection } { send -X pipe-no-clear "tmux -S '#{socket_path}' load-buffer -" ; send -X stop-selection }
+bind -T copy-mode    MouseDragEnd1Pane if -F '#{==:#{@sticky_role},claude}' { send -X pipe-no-clear "@BIN@ add --socket '#{socket_path}' --client '#{client_name}' --pane '#{pane_id}' --sy '#{selection_start_y}' --sx '#{selection_start_x}' --ey '#{selection_end_y}' --ex '#{selection_end_x}' --hsize '#{history_size}' --scroll '#{scroll_position}' --auto" ; send -X stop-selection } { send -X pipe-no-clear "tmux -S '#{socket_path}' load-buffer -" ; send -X stop-selection }
 bind s run-shell -b '@BIN@ commit --quiet --socket "#{socket_path}" --pane "#{pane_id}"'
 bind S run-shell -b '@BIN@ commit --send --quiet --socket "#{socket_path}" --pane "#{pane_id}"'
 # The project is asked for in a prompt of sticky's own rather than tmux's

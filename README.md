@@ -406,7 +406,7 @@ tmux keeps whatever prefix you configured.
 | `C-g B` `C-g b` | box this tab in a container, or take it back out |
 | `C-g a` `C-g A` | carry on for five more turns (stacks), or until told otherwise |
 | `C-g k` | stop what the tab is running — not the tab |
-| `y`, `M-c` in copy mode | copy the selection; ⌘C sends `M-c` with one line of terminal config |
+| `C-c`, `y`, `M-c` in copy mode | copy the selection to the clipboard; ⌘C sends `M-c` with one line of terminal config |
 | `C-g 1`-`C-g 9` in the sidebar | send the pending notes to that tab instead of this one |
 | `C-g r` | reload: rewrite the config, restart the sidebars (`C-g R`) |
 | `C-g L` | print the pending notes into the pane |
@@ -418,17 +418,16 @@ tmux keeps whatever prefix you configured.
 | `alt`-drag | let the drag through to a program that wants the mouse itself |
 
 Over the chat pane, drag with the mouse to note a selection, or press `N`
-in copy mode. **Selecting copies**, in either pane and whether or not the
-selection becomes a note, the way it does in an X11 terminal. `y` in copy
-mode copies the live selection again, wherever you are, and leaves it
-highlighted, and Ctrl-C in the note prompt copies and closes without
-saving anything.
+in copy mode. **Selecting does not copy**: the system clipboard is only
+reached when you ask, with Ctrl-C (or `y`, or ⌘C set up as below) on the
+live selection, which stays highlighted. Ctrl-C in the note prompt copies
+and closes without saving anything.
 
 **Middle-click pastes** the last selection, the way it does in an X11
 terminal: mark something, middle-click, it appears at the prompt. Under tmux
 the mark belongs to tmux rather than to your terminal, so there is no X11
 PRIMARY selection involved — what middle-click pastes is tmux's own buffer,
-which is what every selection here fills. It works the same on macOS, where
+which every selection here fills without touching the clipboard. It works the same on macOS, where
 there is no PRIMARY at all. A pane that draws its own screen still gets the
 click, since an agent with mouse reporting on has its own idea about button
 two, and the sidebar is never pasted into, because it reads every character
@@ -460,7 +459,7 @@ keybind = cmd+c=text:\x1bc
 
 In iTerm2 the same thing is Settings → Keys → Key Bindings, ⌘C → *Send
 Escape Sequence*, with `c` as the sequence. Terminal.app cannot remap ⌘C at
-all, so there `y` and the copy-on-selection are what you have.
+all, so there Ctrl-C and `y` are what you have.
 
 That sends Esc-c, which arrives as `M-c`, and sticky binds `M-c` to copy
 wherever a selection can be copied: the live selection in copy mode, and
