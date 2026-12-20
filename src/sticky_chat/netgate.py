@@ -37,6 +37,15 @@ host's own credential added on this side. The agent gets the repository and
 never the token. Reading and writing are separate permissions, because
 `git-upload-pack` and `git-receive-pack` are separate URLs.
 
+Writing is not one permission either. A push begins by saying what it will
+do to each ref - create it, move it, delete it - and the relay reads that
+before anything is sent on. An agent's ordinary work is a branch of its own:
+making a new branch, and pushing to or deleting a branch that was made
+through this relay, need nothing more than `write`. Anything else - a
+branch that was already there, a tag, any other namespace - is held until
+the ref is approved (`refs`) or the repository is opened entirely (`all`).
+See `push_held`.
+
 *The forwarder.* Programs want a proxy at a TCP address, not at a unix
 socket, and the container has a loopback interface even with no network.
 `FORWARDER_SCRIPT` is a few lines of python that listen on `127.0.0.1` in
@@ -78,6 +87,7 @@ import contextlib
 import fcntl
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -126,6 +136,12 @@ CONNECT_TIMEOUT = 20.0
 RELAY_TIMEOUT = 600.0                  # a silent upstream during a fetch
 NO_CREDENTIAL_TTL = 60.0               # before asking the helper again
 CHUNK = 64 * 1024
+
+# How much of a push is read before deciding: the list of what it does to
+# which ref, which comes before the pack. A push of ten thousand refs fits;
+# one that does not is not ordinary work.
+PUSH_HEAD_LIMIT = 1024 * 1024
+PUSH_REPORT_LIMIT = 1024 * 1024        # of the answer, to learn what took
 
 
 # --------------------------------------------------------------- the list --
@@ -334,9 +350,64 @@ def clean_allowlist(data) -> dict:
         host = normalize_host(str(repo.get("host", "")))
         path = normalize_repo(str(repo.get("path", "")))
         if host and path:
-            clean["repos"].append({"host": host, "path": path,
-                                   "write": repo.get("write") is True})
+            entry = {"host": host, "path": path,
+                     "write": repo.get("write") is True}
+            # Written only when they say something, so a list that never
+            # used them reads as it always did.
+            refs = [ref for ref in repo.get("refs") or []
+                    if valid_ref_pattern(ref)]
+            if refs:
+                entry["refs"] = list(dict.fromkeys(refs))
+            if repo.get("all") is True:
+                entry["all"] = True
+            clean["repos"].append(entry)
     return clean
+
+
+def find_repo(repos: Iterable, host: str, path: str) -> dict | None:
+    """The list's entry for a repository, or None."""
+    host, path = normalize_host(host), normalize_repo(path)
+    for repo in repos:
+        if (isinstance(repo, dict) and path is not None
+                and normalize_host(str(repo.get("host", ""))) == host
+                and normalize_repo(str(repo.get("path", ""))) == path):
+            return repo
+    return None
+
+
+def valid_ref(ref) -> bool:
+    """A ref name we are willing to print, log and compare: no spaces, no
+    control characters, none of the characters git itself forbids."""
+    return (isinstance(ref, str) and bool(ref) and ".." not in ref
+            and not any(ord(c) <= 0x20 or ord(c) == 0x7f or c in "~^:?[\\*"
+                        for c in ref))
+
+
+def valid_ref_pattern(pattern) -> bool:
+    """Whether `pattern` can stand in an entry's `refs`: a full ref name
+    (`refs/heads/main`), or the start of one and a `*` (`refs/tags/*`,
+    `refs/heads/release-*`). The `*` is only ever last, and everything
+    starts with `refs/` - to allow everything, say `all`."""
+    if not isinstance(pattern, str) or not pattern.startswith("refs/"):
+        return False
+    stem = pattern[:-1] if pattern.endswith("*") else pattern
+    return valid_ref(stem)
+
+
+def ref_matches(pattern: str, ref: str) -> bool:
+    """Whether one approved pattern covers one ref. Case matters, as it
+    does to git: `refs/heads/Main` is another branch."""
+    if pattern.endswith("*"):
+        return ref.startswith(pattern[:-1])
+    return pattern == ref
+
+
+def ref_approved(entry: dict | None, ref: str) -> bool:
+    """Whether the user has said this ref may be changed in any way."""
+    if not entry:
+        return False
+    return entry.get("all") is True or any(
+        ref_matches(pattern, ref) for pattern in entry.get("refs") or [])
 
 
 def load_allowlist(path: str) -> dict:
@@ -446,6 +517,115 @@ def remove_repo(path: str, host: str, repo: str) -> bool:
         return changed
 
 
+def _repo_entry(data: dict, host: str, repo: str) -> dict:
+    """The entry to edit, made if it is not there. Approving a push is
+    approving pushing, so the entry comes back writable."""
+    host, name = normalize_host(host), normalize_repo(repo)
+    if not host or name is None:
+        raise ValueError(f"not a repository: {host}/{repo}")
+    entry = find_repo(data["repos"], host, name)
+    if entry is None:
+        entry = {"host": host, "path": name, "write": True}
+        data["repos"].append(entry)
+    entry["write"] = True
+    return entry
+
+
+def allow_ref(path: str, host: str, repo: str, ref: str) -> bool:
+    """Approve every kind of push to one ref, or to the refs a trailing
+    `*` covers (see `valid_ref_pattern`). The repository is listed and made
+    writable if it was not. True if the list changed."""
+    if not valid_ref_pattern(ref):
+        raise ValueError(f"not a ref: {ref!r}")
+    with _editing(path) as data:
+        entry = find_repo(data["repos"], host, repo)
+        had = bool(entry and entry["write"] and ref in entry.get("refs", []))
+        entry = _repo_entry(data, host, repo)
+        if ref not in entry.setdefault("refs", []):
+            entry["refs"].append(ref)
+        return not had
+
+
+def disallow_ref(path: str, host: str, repo: str, ref: str) -> bool:
+    """Take an approved ref back. True if it was there."""
+    with _editing(path) as data:
+        entry = find_repo(data["repos"], host, repo)
+        if entry is None or ref not in entry.get("refs", []):
+            return False
+        entry["refs"].remove(ref)
+        return True
+
+
+def allow_all(path: str, host: str, repo: str, on: bool = True) -> bool:
+    """Let every push to a repository through unread - any ref, forced or
+    not, tags, deletions - or with `on=False` take that back, which leaves
+    `write` and `refs` as they were. True if the list changed."""
+    with _editing(path) as data:
+        entry = find_repo(data["repos"], host, repo)
+        had = bool(entry and entry.get("all"))
+        if not on:
+            if had:
+                del entry["all"]
+            return had
+        had = had and entry["write"]
+        _repo_entry(data, host, repo)["all"] = True
+        return not had
+
+
+# The branches that were made through the relay, per repository: the ones an
+# agent may go on pushing to without asking. A file beside the list rather
+# than part of it, because the list is what a person approved and this is
+# what the gate observed.
+#
+#     {"github.com/owner/name": ["refs/heads/agent-work"]}
+
+def load_created(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: [ref for ref in refs if isinstance(ref, str)]
+            for key, refs in data.items() if isinstance(refs, list)}
+
+
+def created_refs(path: str, host: str, repo: str) -> set:
+    """The branches of one repository that were created through the
+    relay."""
+    key = f"{normalize_host(host)}/{normalize_repo(repo)}"
+    return set(load_created(path).get(key, []))
+
+
+def update_created(path: str, host: str, repo: str,
+                   add: Iterable = (), remove: Iterable = ()) -> None:
+    """Note branches made, and forget branches deleted. Atomic, and one
+    writer at a time, like the list."""
+    key = f"{normalize_host(host)}/{normalize_repo(repo)}"
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_created(path)
+        refs = (set(data.get(key, [])) | set(add)) - set(remove)
+        if refs == set(data.get(key, [])):
+            return
+        data[key] = sorted(refs)
+        if not refs:
+            del data[key]
+        fd, temp = tempfile.mkstemp(prefix=".created-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+                handle.write("\n")
+            os.replace(temp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+            raise
+
+
 class Allowlist:
     """The list as the running gate sees it: read from the file again when
     the file has changed, and not otherwise.
@@ -486,7 +666,18 @@ class DeniedLog:
     `target` is what would have to be approved: for a host, the entry that
     would let it through (`name`, or `name:port` off the web ports); for a
     repository, `host/owner/name`. The same refusal within `window` seconds
-    is written once."""
+    is written once.
+
+    A push that was held is one line for each ref it was held for, kind
+    `ref`, with what the push would have done to it:
+
+        {"time": ..., "kind": "ref", "write": true, "reason": "not-approved",
+         "target": "github.com/owner/name:refs/heads/main",
+         "action": "update"}
+
+    `action` is `create`, `update` or `delete`. A push the relay could not
+    read at all is held as the target `host/owner/name:*`, and the reason
+    says so."""
 
     def __init__(self, path: str | None, window: float = DENIED_WINDOW):
         self.path = path
@@ -495,12 +686,13 @@ class DeniedLog:
         self._last: dict = {}
 
     def record(self, kind: str, target: str, write: bool = False,
-               reason: str = "not-listed") -> bool:
+               reason: str = "not-listed",
+               action: str | None = None) -> bool:
         """Note a refusal. True if a line was written."""
         if not self.path:
             return False
         now = time.time()
-        key = (kind, target, bool(write))
+        key = (kind, target, bool(write), action)
         with self._lock:
             last = self._last.get(key)
             if last is not None and now - last < self.window:
@@ -508,9 +700,11 @@ class DeniedLog:
             if len(self._last) > 4096:      # an agent probing many names
                 self._last.clear()
             self._last[key] = now
-            line = json.dumps({"time": round(now, 3), "kind": kind,
-                               "target": target, "write": bool(write),
-                               "reason": reason})
+            item = {"time": round(now, 3), "kind": kind, "target": target,
+                    "write": bool(write), "reason": reason}
+            if action:
+                item["action"] = action
+            line = json.dumps(item)
             try:
                 self._trim()
                 fd = os.open(self.path,
@@ -544,9 +738,11 @@ def recent_denials(path: str, since: float = 3600.0,
     """What was refused in the last `since` seconds, each distinct thing
     once, newest first.
 
-    Each is the newest line for its `(kind, target, write)`. Give the
-    current `allowlist` to leave out what has been approved since: a list
-    of things still to decide, which is what a review wants to show."""
+    Each is the newest line for its `(kind, target, write, action)`. Give
+    the current `allowlist` to leave out what has been approved since: a
+    list of things still to decide, which is what a review wants to show.
+    A held ref counts as approved once it is in the repository's `refs` or
+    the repository says `all`."""
     now = time.time() if now is None else now
     newest: dict = {}
     try:
@@ -557,7 +753,8 @@ def recent_denials(path: str, since: float = 3600.0,
     for line in lines:
         try:
             item = json.loads(line)
-            key = (item["kind"], item["target"], bool(item.get("write")))
+            key = (item["kind"], item["target"], bool(item.get("write")),
+                   item.get("action"))
             when = float(item["time"])
         except (ValueError, KeyError, TypeError):
             continue
@@ -574,6 +771,14 @@ def recent_denials(path: str, since: float = 3600.0,
 
 def _now_allowed(allowlist: dict, item: dict) -> bool:
     target = str(item.get("target", ""))
+    if item.get("kind") == "ref":
+        # No ref name has a colon in it, so the last one is the divider
+        # even when the host has a port.
+        repo, _, ref = target.rpartition(":")
+        host, _, path = repo.partition("/")
+        entry = find_repo(allowlist.get("repos", []), host, path)
+        return bool(entry and entry.get("write") is True
+                    and ref_approved(entry, ref))
     if item.get("kind") == "repo":
         host, _, path = target.partition("/")
         return repo_allowed(allowlist.get("repos", []), host, path,
@@ -803,7 +1008,223 @@ _RELAY_RESPONSE_DROP = ("connection", "keep-alive", "transfer-encoding",
                         "authorization")
 
 
+# ----------------------------------------------------------------- pushes --
+
+PushCommand = namedtuple("PushCommand", "old new ref")
+PushHead = namedtuple("PushHead", "commands capabilities length")
+
+_OID = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def _pkt(data: bytes, pos: int):
+    """The pkt-line at `pos` as `(payload, next position)`: payload is None
+    for a flush, and the whole result is None if the line is not all there
+    yet. ValueError if it is not a pkt-line."""
+    if len(data) < pos + 4:
+        return None
+    if not re.match(rb"^[0-9a-fA-F]{4}$", data[pos:pos + 4]):
+        raise ValueError("it is not in git's packet format")
+    size = int(data[pos:pos + 4], 16)
+    if size == 0:
+        return None, pos + 4
+    if size < 4:
+        raise ValueError("it is not in git's packet format")
+    if len(data) < pos + size:
+        return None
+    return data[pos + 4:pos + size], pos + size
+
+
+def parse_push_head(data: bytes) -> PushHead | None:
+    """The start of a `git-receive-pack` request body: what the push will
+    do, before the pack that does it.
+
+        *PKT-LINE("shallow" SP obj-id)
+        PKT-LINE(old-id SP new-id SP refname NUL capabilities)
+        *PKT-LINE(old-id SP new-id SP refname)
+        flush-pkt
+
+    Returns None while `data` does not yet reach the flush, and then the
+    commands, the capabilities the client asked for, and how many bytes
+    that was - what follows (push options, the pack) is not looked at. A
+    body that is a lone flush is a push of nothing, which git sends to see
+    whether it will be let in; it has no commands and is not an error.
+
+    ValueError, with words fit to show, for anything that is not this: a
+    signed push (`push-cert`, whose commands are inside the certificate),
+    a line that is not a command, a ref name that is not one."""
+    commands: list = []
+    capabilities: frozenset = frozenset()
+    pos = 0
+    while True:
+        got = _pkt(data, pos)
+        if got is None:
+            return None
+        line, pos = got
+        if line is None:
+            return PushHead(commands, capabilities, pos)
+        if line.startswith(b"shallow ") and not commands:
+            if not _OID.match(line[8:].rstrip(b"\n").decode("latin-1")):
+                raise ValueError("it has a line that is not a command")
+            continue
+        if line.startswith(b"push-cert"):
+            raise ValueError("it is a signed push")
+        line, nul, extra = line.partition(b"\0")
+        if nul and commands:
+            raise ValueError("it has a line that is not a command")
+        try:
+            parts = line.decode("utf-8").rstrip("\n").split(" ")
+            if nul:
+                capabilities = frozenset(extra.decode("utf-8").split())
+        except UnicodeDecodeError:
+            raise ValueError("it has a line that is not a command") from None
+        if len(parts) != 3:
+            raise ValueError("it has a line that is not a command")
+        old, new, ref = parts
+        if (not _OID.match(old) or not _OID.match(new)
+                or len(old) != len(new) or not valid_ref(ref)
+                or (not old.strip("0") and not new.strip("0"))):
+            raise ValueError("it has a line that is not a command")
+        commands.append(PushCommand(old, new, ref))
+
+
+def push_action(command: PushCommand) -> str:
+    """`create`, `delete` or `update`: what the client says it is doing,
+    which the far end checks against what is there. An update is an update
+    - whether it is a fast-forward or a forced one cannot be told from
+    here, so nothing here says which."""
+    if not command.old.strip("0"):
+        return "create"
+    if not command.new.strip("0"):
+        return "delete"
+    return "update"
+
+
+def push_held(entry: dict | None, created: Iterable,
+              commands: Iterable) -> list:
+    """The commands of a push that need approval, as `(ref, action)`;
+    empty when the push may go.
+
+    `entry` is the repository's entry in the list and `created` the
+    branches made through this relay. A command goes through when
+
+    - the entry says `all`, or the ref is covered by its `refs`; or
+    - it creates a branch (`refs/heads/...`) - a claim the far end holds
+      it to, so it cannot be a way to overwrite one that exists; or
+    - it updates or deletes a branch that is in `created`.
+
+    Everything else is held: any other branch, every tag, every other
+    namespace."""
+    created = set(created)
+    held = []
+    for command in commands:
+        action = push_action(command)
+        branch = command.ref.startswith("refs/heads/")
+        if (ref_approved(entry, command.ref)
+                or (branch and action == "create")
+                or (branch and command.ref in created)):
+            continue
+        held.append((command.ref, action))
+    return held
+
+
+def _doing(ref: str, action: str) -> str:
+    if action == "create" and ref.startswith("refs/tags/"):
+        return "create tag"
+    return action
+
+
+def push_refusal(target: str, held: list, note: str = "") -> list:
+    """What the agent is told when a push is held, a line at a time: what
+    it would have done, and how to ask."""
+    lines = [f"sticky: this push to {target} is held for the user's "
+             f"approval" + (f": {note}" if note else ".")]
+    if held:
+        lines.append("sticky: it would:")
+        lines += [f"sticky:   {_doing(ref, action)} {ref}"
+                  for ref, action in held]
+        lines.append("sticky: ask for each with:")
+        lines += [f"sticky:   sticky-request --push-ref {target}:{ref}"
+                  for ref, _ in held]
+        lines.append("sticky: or for every ref of this repository with:")
+    else:
+        lines.append("sticky: ask with:")
+    lines.append(f"sticky:   sticky-request --push-all {target}")
+    return lines
+
+
+def _pkt_line(payload: bytes) -> bytes:
+    return b"%04x%s" % (len(payload) + 4, payload)
+
+
+def push_report(head: PushHead, held: list, lines: list) -> bytes:
+    """A refusal in receive-pack's own words, so that `git push` prints it
+    the way it prints a hook's: the explanation as `remote:` lines, and
+    each ref as `! [remote rejected]`.
+
+    Every ref of the push is reported as not done, the held ones as held
+    and the rest as kept back with them - nothing was sent on, so none of
+    it happened."""
+    reasons = dict.fromkeys((ref for ref, _ in held), "held for approval")
+    report = _pkt_line(b"unpack ok\n")
+    for command in head.commands:
+        reason = reasons.get(command.ref) or (
+            "not pushed: another ref in this push was held" if held
+            else "held for approval")
+        report += _pkt_line(f"ng {command.ref} {reason}\n".encode())
+    report += b"0000"
+    if not head.capabilities & {"side-band-64k", "side-band"}:
+        return report
+    out = b"".join(_pkt_line(b"\x02" + (line + "\n").encode())
+                   for line in lines)
+    # 999 is all the older of the two side bands carries in one packet.
+    for start in range(0, len(report), 900):
+        out += _pkt_line(b"\x01" + report[start:start + 900])
+    return out + b"0000"
+
+
+def parse_push_report(data: bytes, sideband: bool) -> set:
+    """The refs an upstream's answer to a push says `ok` for. Empty when
+    the unpack failed, when the answer cannot be read, and for a ref the
+    far end says it stored under another name."""
+    try:
+        if sideband:
+            inner, pos = b"", 0
+            while pos < len(data):
+                got = _pkt(data, pos)
+                if got is None:
+                    raise ValueError("cut short")
+                line, pos = got
+                if line is None:
+                    break
+                if line[:1] == b"\x01":
+                    inner += line[1:]
+            data = inner
+        lines, pos = [], 0
+        while pos < len(data):
+            got = _pkt(data, pos)
+            if got is None:
+                raise ValueError("cut short")
+            line, pos = got
+            if line is None:
+                break
+            lines.append(line.decode("utf-8").rstrip("\n"))
+    except ValueError:
+        return set()
+    if not lines or lines[0] != "unpack ok":
+        return set()
+    done: list = []
+    for line in lines[1:]:
+        if line.startswith("ok "):
+            done.append(line[3:])
+        elif line.startswith("option refname ") and done:
+            done.pop()
+    return set(done)
+
+
 # ------------------------------------------------------------- connections --
+
+_HELD = object()                       # a push that was answered, not sent
+
 
 class _Refused(Exception):
     """A request the gate will not carry: the status and the one line."""
@@ -939,6 +1360,8 @@ class NetGate:
     `upstreams` maps a git host to the base URL the relay uses for it in
     place of `https://<host>` - for a test, or a mirror. Such a base is
     the host's own configuration and is connected to as written.
+    `created_path` is where the branches made through the relay are kept;
+    `<allowlist>.created` unless said.
     `credential` is `git_credential` unless a test says otherwise, and
     `resolver` is `resolve`.
     """
@@ -949,9 +1372,11 @@ class NetGate:
                  credential: Callable | None = None,
                  resolver: Callable | None = None,
                  ssl_context: ssl.SSLContext | None = None,
-                 denied_window: float = DENIED_WINDOW):
+                 denied_window: float = DENIED_WINDOW,
+                 created_path: str | None = None):
         self.socket_path = socket_path
         self.allowlist = Allowlist(allowlist_path)
+        self.created_path = created_path or allowlist_path + ".created"
         self.denied = DeniedLog(denied_path, denied_window)
         self.upstreams = dict(upstreams or {})
         self.credential = credential or git_credential
@@ -1203,6 +1628,14 @@ class NetGate:
                 for v in _header(request.headers, "expect")):
             client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
 
+        push = None
+        if asked.tail == "git-receive-pack":
+            body, push = self._check_push(client, request, asked, body,
+                                          find_repo(repos, asked.host,
+                                                    asked.repo))
+            if body is _HELD:
+                return
+
         base = urlsplit(self.upstreams.get(asked.host)
                         or f"https://{asked.host}")
         auth = self._authorization(asked.host, asked.repo + ".git")
@@ -1235,9 +1668,109 @@ class NetGate:
                     + ("and refused the host's credential" if auth else
                        "and the host has no credential for it")
                     + "; the user has to fix that outside the sandbox"))
-            self._send_response(client, request, response)
+            report, noted = None, None
+            if push and push.commands and response.status == 200:
+                report = bytearray()
+
+                def noted():
+                    self._note_pushed(asked, push, bytes(report))
+            self._send_response(client, request, response, report, noted)
         finally:
             connection.close()
+
+    def _check_push(self, client, request, asked, body, entry):
+        """Read what a push says it will do and decide, before anything of
+        it goes upstream. Returns the body to send on - the part that was
+        read, then the rest as it comes - and the parsed head; or `_HELD`
+        when the client has been answered instead.
+
+        A push that cannot be read is not guessed at: it goes only for a
+        repository that says `all`, where there is nothing to decide."""
+        target = f"{asked.host}/{asked.repo}"
+        everything = bool(entry and entry.get("all") is True)
+        packed = [v for v in _header(request.headers, "content-encoding")
+                  if v.strip().lower() not in ("", "identity")]
+        head, read, problem = None, b"", ""
+        if body is None:
+            problem = "it has no body"
+        elif packed:
+            problem = "it is compressed (Content-Encoding)"
+        else:
+            try:
+                for piece in body:
+                    read += piece
+                    head = parse_push_head(read)
+                    if head is not None:
+                        break
+                    if len(read) > PUSH_HEAD_LIMIT:
+                        raise ValueError("it names too many refs to read")
+                else:
+                    raise ValueError("it ends before its commands do")
+            except ValueError as failed:
+                problem = str(failed)
+            body = itertools.chain([read], body)
+        if everything:
+            return body, head
+        held = []
+        if not problem:
+            held = push_held(entry, created_refs(self.created_path,
+                                                 asked.host, asked.repo),
+                             head.commands)
+            if head.commands and "push-options" in head.capabilities:
+                # What a forge does with an option is the forge's own
+                # business - open a merge request, merge it when checks
+                # pass - and is not a change to the ref that carried it.
+                problem = "it carries push options (-o)"
+            elif not held:
+                return body, head
+        for ref, action in held:
+            self.denied.record("ref", f"{target}:{ref}", write=True,
+                               reason="not-approved", action=action)
+        if problem:
+            self.denied.record("ref", f"{target}:*", write=True,
+                               reason="unreadable-push", action="update")
+        lines = push_refusal(target, held,
+                             f"the relay cannot check it, {problem}."
+                             if problem else "")
+        # The client is still sending, and will not listen until it has
+        # finished: take the rest of what it says and drop it.
+        with contextlib.suppress(ValueError):
+            for _ in body or ():
+                pass
+        if head is None or not head.capabilities & {"report-status",
+                                                    "report-status-v2"}:
+            raise _Refused(403, "sticky: " + " ".join(
+                line[len("sticky:"):].strip() for line in lines))
+        answer = push_report(head, held, lines)
+        client.sendall((
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/x-git-receive-pack-result\r\n"
+            "Cache-Control: no-cache\r\n"
+            f"Content-Length: {len(answer)}\r\n"
+            "Connection: close\r\n\r\n").encode() + answer)
+        return _HELD, head
+
+    def _note_pushed(self, asked, push, report: bytes) -> None:
+        """Remember the branches this push made and forget the ones it
+        deleted - going by what the far end said it did, ref by ref, and
+        not by what was asked. An answer that cannot be read records
+        nothing, which costs the agent a question later and nothing
+        else."""
+        done = parse_push_report(report, bool(
+            push.capabilities & {"side-band-64k", "side-band"}))
+        made, gone = [], []
+        for command in push.commands:
+            if (command.ref in done
+                    and command.ref.startswith("refs/heads/")):
+                action = push_action(command)
+                if action == "create":
+                    made.append(command.ref)
+                elif action == "delete":
+                    gone.append(command.ref)
+        if made or gone:
+            with contextlib.suppress(OSError):
+                update_created(self.created_path, asked.host, asked.repo,
+                               add=made, remove=gone)
 
     def _upstream_http(self, host: str, base):
         """An `http.client` connection whose socket we opened ourselves, so
@@ -1290,15 +1823,25 @@ class NetGate:
                                        time.time() + NO_CREDENTIAL_TTL)
             return header
 
-    def _send_response(self, client, request, response) -> None:
+    def _send_response(self, client, request, response,
+                       copy: bytearray | None = None,
+                       finish: Callable | None = None) -> None:
         """The upstream's answer, streamed. Its status and its own headers
         go back; nothing of the request we made does. A redirect is passed
         on as the answer it is and not followed: the client may follow it,
-        through this proxy, as itself and with no credential."""
+        through this proxy, as itself and with no credential.
+
+        `copy` is filled with the start of the body, for a push's report,
+        and `finish` is called when the body has all been read but before
+        the client can know it has ended - so that what a push changed is
+        on record by the time git returns, and the push that follows it
+        is judged by it. That needs an ending of our own to withhold,
+        which is why such an answer is always re-framed."""
         has_body = not (request.method == "HEAD"
                         or response.status in (204, 304)
                         or 100 <= response.status < 200)
-        length = response.getheader("Content-Length")
+        length = (response.getheader("Content-Length")
+                  if finish is None else None)
         chunked = (has_body and length is None
                    and request.version != "HTTP/1.0")
         lines = [f"HTTP/1.1 {response.status} {response.reason}"]
@@ -1314,8 +1857,12 @@ class NetGate:
             data = response.read1(CHUNK)
             if not data:
                 break
+            if copy is not None and len(copy) < PUSH_REPORT_LIMIT:
+                copy += data
             client.sendall(b"%x\r\n%s\r\n" % (len(data), data)
                            if chunked else data)
+        if finish is not None:
+            finish()
         if chunked:
             client.sendall(b"0\r\n\r\n")
 

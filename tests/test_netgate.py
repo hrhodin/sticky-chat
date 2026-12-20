@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import http.client
 import http.server
 import json
@@ -27,6 +28,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -793,6 +795,9 @@ def test_a_redirect_is_handed_back_and_not_followed(paths, relay, forge):
 
 
 def test_a_chunked_gzipped_body_arrives_intact(paths, relay, forge):
+    # A compressed push cannot be read, so it goes only where every push
+    # goes; that is tested further down, and this is about the bytes.
+    ng.allow_all(paths.allow, "github.com", "owner/mine")
     forge.reply = lambda request: (200, {}, b"got %d" % len(request["body"]))
     packed = gzip.compress(os.urandom(200_000))
     parts = [packed[i:i + 7001] for i in range(0, len(packed), 7001)]
@@ -853,6 +858,421 @@ def test_a_response_with_no_length_is_streamed_whole(paths, start):
     assert response.getheader("Transfer-Encoding") == "chunked"
     assert text == payload
     listener.close()
+
+
+# --------------------------------------------------------------- pushes --
+
+Z, A, B = "0" * 40, "a" * 40, "b" * 40
+CAPS = "report-status side-band-64k agent=git/2.39"
+PACK = b"PACK" + os.urandom(5000)
+
+
+def pkt(payload) -> bytes:
+    if isinstance(payload, str):
+        payload = payload.encode()
+    return b"%04x%s" % (len(payload) + 4, payload)
+
+
+def push_body(commands, caps=CAPS, pack=PACK) -> bytes:
+    """A receive-pack request as git writes one: the first command carries
+    the capabilities after a NUL, a flush ends the list, the pack
+    follows."""
+    out = b""
+    for index, (old, new, ref) in enumerate(commands):
+        extra = "\0" + caps if index == 0 else ""
+        out += pkt(f"{old} {new} {ref}{extra}\n")
+    return out + b"0000" + pack
+
+
+def report(*lines, band=True) -> bytes:
+    """What receive-pack answers: `unpack ok`, then a line for each ref."""
+    inner = b"".join(pkt(line + "\n") for line in ("unpack ok", *lines))
+    inner += b"0000"
+    if not band:
+        return inner
+    return pkt(b"\x02Resolving deltas\n") + pkt(b"\x01" + inner) + b"0000"
+
+
+def test_the_commands_of_a_push_are_read_and_nothing_after_them():
+    body = push_body([(Z, A, "refs/heads/new"), (A, B, "refs/heads/main"),
+                      (B, Z, "refs/tags/v1")])
+    head = ng.parse_push_head(body)
+    assert head.commands == [(Z, A, "refs/heads/new"),
+                             (A, B, "refs/heads/main"),
+                             (B, Z, "refs/tags/v1")]
+    assert [ng.push_action(c) for c in head.commands] == [
+        "create", "update", "delete"]
+    assert "side-band-64k" in head.capabilities
+    assert "report-status" in head.capabilities
+    assert body[head.length:] == PACK
+    # Not there yet, at every length short of the flush.
+    for cut in range(head.length):
+        assert ng.parse_push_head(body[:cut]) is None, cut
+    assert ng.parse_push_head(body[:head.length]) == head
+
+    # A push of nothing, which git sends first to see if it will be let in.
+    assert ng.parse_push_head(b"0000") == ([], frozenset(), 4)
+    # No capabilities, no newline, sha256, and a shallow line in front.
+    long = "c" * 64
+    odd = (pkt(f"shallow {A}\n") + pkt(f"{'0' * 64} {long} refs/heads/x")
+           + b"0000")
+    assert ng.parse_push_head(odd).commands == [
+        ("0" * 64, long, "refs/heads/x")]
+    # Push options come after the flush and are not ours to read.
+    options = push_body([(Z, A, "refs/heads/x")], caps=CAPS + " push-options",
+                        pack=pkt("ci.skip") + b"0000" + PACK)
+    head = ng.parse_push_head(options)
+    assert "push-options" in head.capabilities and len(head.commands) == 1
+
+
+@pytest.mark.parametrize("body", [
+    b"PACK\x00\x00\x00\x02",                          # no commands at all
+    b"zzzz",
+    b"0001",                                           # a v2 delimiter
+    pkt("push-cert\0report-status\n") + b"0000",      # a signed push
+    pkt(f"{Z} {A}\n") + b"0000",                       # no ref
+    pkt(f"{Z} {A} refs/heads/a b\n") + b"0000",        # a space in the ref
+    pkt(f"{Z} {A} refs/heads/a\x07\n") + b"0000",      # a control character
+    pkt(f"{Z} {Z} refs/heads/a\n") + b"0000",          # neither old nor new
+    pkt(f"{Z} {'a' * 39} refs/heads/a\n") + b"0000",   # not an object id
+    pkt(f"{Z} {'c' * 64} refs/heads/a\n") + b"0000",   # two hash lengths
+    pkt(f"{Z} {A} refs/heads/a\n")
+    + pkt(f"{Z} {A} refs/heads/b\0report-status\n") + b"0000",
+    pkt(f"{Z} {A} refs/heads/a\n") + pkt(f"shallow {A}\n") + b"0000",
+    pkt(b"\xff\xfe " + A.encode() + b" refs/heads/a\n") + b"0000",
+])
+def test_a_push_that_is_not_one_is_an_error_and_not_a_guess(body):
+    with pytest.raises(ValueError):
+        ng.parse_push_head(body)
+
+
+def test_which_refs_a_pattern_covers():
+    assert ng.ref_matches("refs/heads/main", "refs/heads/main")
+    assert not ng.ref_matches("refs/heads/main", "refs/heads/Main")
+    assert not ng.ref_matches("refs/heads/main", "refs/heads/main2")
+    assert ng.ref_matches("refs/tags/*", "refs/tags/v1/rc")
+    assert not ng.ref_matches("refs/tags/*", "refs/tags")
+    assert ng.ref_matches("refs/heads/release-*", "refs/heads/release-2")
+    assert not ng.ref_matches("refs/heads/release-*", "refs/heads/main")
+    for good in ("refs/heads/main", "refs/tags/*", "refs/heads/rel-*",
+                 "refs/*"):
+        assert ng.valid_ref_pattern(good), good
+    for bad in ("main", "*", "refs/*/main", "refs/heads/a b", "", None,
+                "refs/heads/a..b", "heads/main"):
+        assert not ng.valid_ref_pattern(bad), bad
+
+
+PLAIN = {"host": "h", "path": "o/n", "write": True}
+
+
+@pytest.mark.parametrize("entry, created, command, held", [
+    # A new branch is the agent's own from the start.
+    (PLAIN, [], (Z, A, "refs/heads/work"), None),
+    # A branch that was there is not: moving it, deleting it.
+    (PLAIN, [], (A, B, "refs/heads/main"), "update"),
+    (PLAIN, [], (A, Z, "refs/heads/main"), "delete"),
+    # One this relay made can be moved and deleted.
+    (PLAIN, ["refs/heads/work"], (A, B, "refs/heads/work"), None),
+    (PLAIN, ["refs/heads/work"], (A, Z, "refs/heads/work"), None),
+    (PLAIN, ["refs/heads/work"], (A, B, "refs/heads/work2"), "update"),
+    # Tags and every other namespace, whatever is done to them.
+    (PLAIN, [], (Z, A, "refs/tags/v1"), "create"),
+    (PLAIN, [], (A, B, "refs/tags/v1"), "update"),
+    (PLAIN, [], (A, Z, "refs/tags/v1"), "delete"),
+    (PLAIN, [], (Z, A, "refs/notes/commits"), "create"),
+    (PLAIN, [], (Z, A, "refs/pull/1/head"), "create"),
+    (PLAIN, [], (Z, A, "HEAD"), "create"),
+    # "Created" is a list of branches; a tag does not get in by being on it.
+    (PLAIN, ["refs/tags/v1"], (A, B, "refs/tags/v1"), "update"),
+    # What the user approved, by name and by pattern.
+    ({**PLAIN, "refs": ["refs/heads/main"]}, [],
+     (A, B, "refs/heads/main"), None),
+    ({**PLAIN, "refs": ["refs/heads/main"]}, [],
+     (A, Z, "refs/heads/main"), None),
+    ({**PLAIN, "refs": ["refs/heads/main"]}, [],
+     (A, B, "refs/heads/dev"), "update"),
+    ({**PLAIN, "refs": ["refs/tags/*"]}, [], (Z, A, "refs/tags/v1"), None),
+    ({**PLAIN, "refs": ["refs/tags/*"]}, [],
+     (A, B, "refs/heads/main"), "update"),
+    ({**PLAIN, "all": True}, [], (A, Z, "refs/heads/main"), None),
+    ({**PLAIN, "all": True}, [], (Z, A, "refs/anything/at/all"), None),
+    (None, [], (A, B, "refs/heads/main"), "update"),
+])
+def test_what_a_push_may_do_without_asking(entry, created, command, held):
+    got = ng.push_held(entry, created, [ng.PushCommand(*command)])
+    assert got == ([(command[2], held)] if held else [])
+
+
+def test_one_held_ref_does_not_hide_behind_the_others():
+    commands = [ng.PushCommand(Z, A, "refs/heads/work"),
+                ng.PushCommand(A, B, "refs/heads/main"),
+                ng.PushCommand(Z, A, "refs/tags/v1")]
+    assert ng.push_held(PLAIN, [], commands) == [
+        ("refs/heads/main", "update"), ("refs/tags/v1", "create")]
+    lines = ng.push_refusal("h/o/n", ng.push_held(PLAIN, [], commands))
+    text = "\n".join(lines)
+    assert "update refs/heads/main" in text
+    assert "create tag refs/tags/v1" in text
+    assert "sticky-request --push-ref h/o/n:refs/heads/main" in text
+    assert "sticky-request --push-ref h/o/n:refs/tags/v1" in text
+    assert "sticky-request --push-all h/o/n" in text
+    assert "refs/heads/work" not in text
+
+
+def test_the_answer_to_a_push_is_read_ref_by_ref():
+    answer = report("ok refs/heads/a", "ng refs/heads/b hook declined",
+                    "ok refs/heads/c")
+    assert ng.parse_push_report(answer, True) == {"refs/heads/a",
+                                                  "refs/heads/c"}
+    plain = report("ok refs/heads/a", band=False)
+    assert ng.parse_push_report(plain, False) == {"refs/heads/a"}
+    # A ref the far end stored under another name is not the one asked for.
+    renamed = report("ok refs/for/main", "option refname refs/pull/1/head",
+                     "ok refs/heads/a", band=False)
+    assert ng.parse_push_report(renamed, False) == {"refs/heads/a"}
+    failed = (pkt("unpack index-pack failed\n")
+              + pkt("ok refs/heads/a\n") + b"0000")
+    assert ng.parse_push_report(failed, False) == set()
+    for junk in (b"", b"<html>", answer[:-9], plain[:7]):
+        assert ng.parse_push_report(junk, True) == set()
+        assert ng.parse_push_report(junk, False) == set()
+
+    # And ours is one git would read the same way.
+    head = ng.parse_push_head(push_body([(A, B, "refs/heads/main"),
+                                         (Z, A, "refs/heads/x")]))
+    ours = ng.push_report(head, [("refs/heads/main", "update")], ["sticky"])
+    assert ng.parse_push_report(ours, True) == set()
+    assert b"ng refs/heads/main held for approval\n" in ours
+    assert b"ng refs/heads/x not pushed" in ours
+    assert pkt(b"\x02sticky\n") in ours
+
+
+def test_approved_refs_are_kept_by_everything_that_edits_the_list(paths):
+    # A list from before there were such things still reads the same.
+    old = {"hosts": [], "repos": [{"host": "github.com", "path": "o/n",
+                                   "write": True}]}
+    ng.save_allowlist(paths.allow, old)
+    assert ng.load_allowlist(paths.allow) == old
+
+    assert ng.allow_ref(paths.allow, "github.com", "O/N.git",
+                        "refs/heads/main")
+    assert not ng.allow_ref(paths.allow, "github.com", "o/n",
+                            "refs/heads/main")
+    assert ng.allow_ref(paths.allow, "github.com", "o/n", "refs/tags/*")
+    assert ng.allow_all(paths.allow, "github.com", "o/n")
+    assert not ng.allow_all(paths.allow, "github.com", "o/n")
+    # Editing something else leaves them alone.
+    ng.add_host(paths.allow, "example.com")
+    assert not ng.add_repo(paths.allow, "github.com", "o/n", write=True)
+    ng.add_repo(paths.allow, "github.com", "other/one")
+    with open(paths.allow) as handle:
+        assert json.load(handle)["repos"] == [
+            {"host": "github.com", "path": "o/n", "write": True,
+             "refs": ["refs/heads/main", "refs/tags/*"], "all": True},
+            {"host": "github.com", "path": "other/one", "write": False}]
+
+    assert ng.allow_all(paths.allow, "github.com", "o/n", on=False)
+    assert not ng.allow_all(paths.allow, "github.com", "o/n", on=False)
+    assert ng.disallow_ref(paths.allow, "github.com", "o/n", "refs/tags/*")
+    assert not ng.disallow_ref(paths.allow, "github.com", "o/n", "refs/x")
+    assert ng.load_allowlist(paths.allow)["repos"][0] == {
+        "host": "github.com", "path": "o/n", "write": True,
+        "refs": ["refs/heads/main"]}
+
+    # Approving a push to a repository lists it, writable.
+    assert ng.allow_ref(paths.allow, "gitlab.com", "g/r", "refs/heads/dev")
+    assert ng.repo_allowed(ng.load_allowlist(paths.allow)["repos"],
+                           "gitlab.com", "g/r", write=True)
+    assert ng.allow_all(paths.allow, "github.com", "other/one")
+    assert ng.find_repo(ng.load_allowlist(paths.allow)["repos"],
+                        "github.com", "other/one")["write"] is True
+    with pytest.raises(ValueError):
+        ng.allow_ref(paths.allow, "github.com", "o/n", "main")
+    # What is not a pattern is dropped on reading, not trusted.
+    ng.save_allowlist(paths.allow, {"repos": [{
+        "host": "h.example", "path": "o/n", "write": True, "all": "yes",
+        "refs": ["refs/heads/ok", "*", 7, "refs/a b", "refs/heads/ok"]}]})
+    assert ng.load_allowlist(paths.allow)["repos"] == [{
+        "host": "h.example", "path": "o/n", "write": True,
+        "refs": ["refs/heads/ok"]}]
+
+
+def test_the_branches_the_relay_made_are_kept_in_a_file(paths):
+    state = paths.allow + ".created"
+    assert ng.created_refs(state, "github.com", "o/n") == set()
+    ng.update_created(state, "GitHub.com", "O/N.git",
+                      add=["refs/heads/b", "refs/heads/a"])
+    ng.update_created(state, "github.com", "other/r", add=["refs/heads/z"])
+    assert ng.created_refs(state, "github.com", "o/n") == {
+        "refs/heads/a", "refs/heads/b"}
+    ng.update_created(state, "github.com", "o/n", remove=["refs/heads/a"])
+    ng.update_created(state, "github.com", "other/r",
+                      remove=["refs/heads/z"])
+    with open(state) as handle:
+        assert json.load(handle) == {"github.com/o/n": ["refs/heads/b"]}
+    with open(state, "w") as handle:
+        handle.write("[1, 2")
+    assert ng.created_refs(state, "github.com", "o/n") == set()
+
+
+PUSH_URL = "http://git.sticky/github.com/owner/mine/git-receive-pack"
+
+
+def ref_denials(path):
+    return [(d["target"], d["action"], d["reason"])
+            for d in denied_lines(path) if d["kind"] == "ref"]
+
+
+def test_a_held_push_is_answered_as_git_would_and_never_sent(
+        paths, relay, forge):
+    body = push_body([(Z, A, "refs/heads/work"), (A, B, "refs/heads/main"),
+                      (Z, B, "refs/tags/v1")])
+    for sent in (body, [body[i:i + 97] for i in range(0, len(body), 97)]):
+        response, text = ask(paths.sock, "POST", PUSH_URL, body=sent)
+        assert response.status == 200
+        assert (response.getheader("Content-Type")
+                == "application/x-git-receive-pack-result")
+        assert ng.parse_push_report(text, True) == set()
+        for line in (b"ng refs/heads/main held for approval\n",
+                     b"ng refs/tags/v1 held for approval\n",
+                     b"ng refs/heads/work not pushed",
+                     b"\x02sticky:   update refs/heads/main\n",
+                     b"\x02sticky:   create tag refs/tags/v1\n",
+                     b"sticky-request --push-ref "
+                     b"github.com/owner/mine:refs/heads/main\n",
+                     b"sticky-request --push-all github.com/owner/mine\n"):
+            assert line in text, line
+    assert forge.seen == [] and relay.asked == []
+    assert ref_denials(paths.denied) == [
+        ("github.com/owner/mine:refs/heads/main", "update", "not-approved"),
+        ("github.com/owner/mine:refs/tags/v1", "create", "not-approved")]
+    assert all(d["write"] for d in denied_lines(paths.denied))
+
+    # Approval is read back out of the log: one ref, then everything.
+    def left():
+        return [d["target"].rpartition(":")[2] for d in ng.recent_denials(
+            paths.denied, allowlist=ng.load_allowlist(paths.allow))]
+
+    assert sorted(left()) == ["refs/heads/main", "refs/tags/v1"]
+    ng.allow_ref(paths.allow, "github.com", "owner/mine", "refs/heads/main")
+    assert left() == ["refs/tags/v1"]
+    ng.allow_all(paths.allow, "github.com", "owner/mine")
+    assert left() == []
+
+
+def test_a_client_that_did_not_ask_for_a_report_gets_a_403(
+        paths, relay, forge):
+    body = push_body([(A, Z, "refs/heads/main")], caps="delete-refs")
+    response, text = ask(paths.sock, "POST", PUSH_URL, body=body)
+    assert response.status == 403
+    assert text.count(b"\n") == 1
+    assert b"delete refs/heads/main" in text
+    assert b"--push-ref github.com/owner/mine:refs/heads/main" in text
+    assert forge.seen == []
+    assert ref_denials(paths.denied)[0][1] == "delete"
+
+
+def test_an_allowed_push_goes_on_whole_and_its_new_branch_is_remembered(
+        paths, relay, forge):
+    """The part that was read to decide is sent on with the rest, byte for
+    byte, however the body was cut up on the way in."""
+    state = paths.allow + ".created"
+    forge.reply = lambda request: (200, {}, report("ok refs/heads/work"))
+    body = push_body([(Z, A, "refs/heads/work")],
+                     pack=b"PACK" + os.urandom(150_000))
+    response, text = ask(paths.sock, "POST", PUSH_URL,
+                         body=[body[i:i + 13] for i in range(0, 299, 13)]
+                         + [body[299:]])
+    assert response.status == 200 and text == report("ok refs/heads/work")
+    assert forge.seen[0]["body"] == body
+    assert forge.seen[0]["headers"]["authorization"] == BASIC
+    assert ng.created_refs(state, "github.com", "owner/mine") == {
+        "refs/heads/work"}
+
+    # Its own branch now: moved (forced or not - there is no telling).
+    update = push_body([(A, B, "refs/heads/work")])
+    response, _ = ask(paths.sock, "POST", PUSH_URL, body=update)
+    assert response.status == 200 and forge.seen[1]["body"] == update
+    assert len(forge.seen[1]["headers"]["content-length"]) > 0
+
+    # The far end said no: a branch that was not made is not remembered.
+    forge.reply = lambda request: (
+        200, {}, report("ng refs/heads/other already exists"))
+    ask(paths.sock, "POST", PUSH_URL,
+        body=push_body([(Z, A, "refs/heads/other")]))
+    forge.reply = lambda request: (500, {}, report("ok refs/heads/third"))
+    ask(paths.sock, "POST", PUSH_URL,
+        body=push_body([(Z, A, "refs/heads/third")]))
+    assert ng.created_refs(state, "github.com", "owner/mine") == {
+        "refs/heads/work"}
+    _, text = ask(paths.sock, "POST", PUSH_URL,
+                  body=push_body([(A, B, "refs/heads/other")]))
+    assert b"ng refs/heads/other held for approval" in text
+    assert len(forge.seen) == 4
+
+    # Deleted, and so no longer anybody's.
+    forge.reply = lambda request: (200, {}, report("ok refs/heads/work"))
+    ask(paths.sock, "POST", PUSH_URL,
+        body=push_body([(B, Z, "refs/heads/work")]))
+    assert len(forge.seen) == 5
+    assert ng.created_refs(state, "github.com", "owner/mine") == set()
+    assert not os.path.exists(paths.denied) or ref_denials(paths.denied) == [
+        ("github.com/owner/mine:refs/heads/other", "update", "not-approved")]
+
+
+def test_what_the_relay_made_is_still_known_after_a_restart(
+        paths, relay, forge, start):
+    forge.reply = lambda request: (200, {}, report("ok refs/heads/work"))
+    ask(paths.sock, "POST", PUSH_URL,
+        body=push_body([(Z, A, "refs/heads/work")]))
+    relay.stop()
+    start(upstreams={"github.com": f"http://127.0.0.1:{forge.port}"},
+          credential=lambda host, path: None)
+    response, _ = ask(paths.sock, "POST", PUSH_URL,
+                      body=push_body([(A, Z, "refs/heads/work")]))
+    assert response.status == 200 and len(forge.seen) == 2
+    assert ref_denials(paths.denied) == []
+
+
+def test_a_push_that_cannot_be_read_goes_only_where_everything_goes(
+        paths, relay, forge):
+    plain = push_body([(Z, A, "refs/heads/work")])
+    cases = [
+        ({"Content-Encoding": "gzip"}, gzip.compress(plain), b"compressed"),
+        ({}, b"this is not a push", b"packet format"),
+        ({}, pkt("push-cert\0report-status\n") + b"0000", b"signed push"),
+        ({}, plain[:60], b"ends before"),
+        ({}, b"".join(pkt(f"{Z} {A} refs/heads/b{n:07d}\n")
+                      for n in range(11_000)), b"too many refs"),
+    ]
+    for headers, body, why in cases:
+        response, text = ask(paths.sock, "POST", PUSH_URL, headers=headers,
+                             body=body)
+        assert response.status == 403, why
+        assert why in text and b"cannot check it" in text
+        assert b"sticky-request --push-all github.com/owner/mine" in text
+    # Push options are readable, and are still not a change to a ref.
+    response, text = ask(
+        paths.sock, "POST", PUSH_URL,
+        body=push_body([(Z, A, "refs/heads/work")],
+                       caps=CAPS + " push-options",
+                       pack=pkt("merge_request.create") + b"0000" + PACK))
+    assert response.status == 200
+    assert b"push options" in text
+    assert b"ng refs/heads/work held for approval" in text
+    assert forge.seen == []
+    assert set(ref_denials(paths.denied)) == {
+        ("github.com/owner/mine:*", "update", "unreadable-push")}
+
+    ng.allow_all(paths.allow, "github.com", "owner/mine")
+    assert ng.recent_denials(
+        paths.denied, allowlist=ng.load_allowlist(paths.allow)) == []
+    for headers, body, _ in cases[:3]:
+        response, _ = ask(paths.sock, "POST", PUSH_URL, headers=headers,
+                          body=body)
+        assert response.status == 200
+        assert forge.seen[-1]["body"] == body
+    assert len(forge.seen) == 3
 
 
 # ----------------------------------------- the forwarder and the server --
@@ -992,6 +1412,8 @@ class Backend(http.server.ThreadingHTTPServer):
     def __init__(self, root):
         self.root = root
         self.authorizations = []
+        self.pushes = 0
+        self.chunked = 0
         super().__init__(("127.0.0.1", 0), self.Handler)
         self.port = self.server_address[1]
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -1006,6 +1428,12 @@ class Backend(http.server.ThreadingHTTPServer):
             self.server.authorizations.append(
                 self.headers.get("Authorization"))
             body = read_body(self)
+            # A lone flush is git knocking, not a push.
+            if (self.path.endswith("/git-receive-pack")
+                    and body != b"0000"):
+                self.server.pushes += 1
+                self.server.chunked += "chunked" in self.headers.get(
+                    "Transfer-Encoding", "")
             path, _, query = self.path.partition("?")
             env = {
                 "PATH": os.environ.get("PATH", ""),
@@ -1060,12 +1488,16 @@ def git_works() -> bool:
 
 @pytest.mark.skipif(not git_works(),
                     reason="needs git with its http-backend")
-def test_a_real_clone_and_a_refused_push_through_everything(
+def test_a_real_clone_and_real_pushes_through_everything(
         paths, start, forwarder, tmp_path):
     """git -> the forwarder's TCP port -> the unix socket -> the relay ->
     `git http-backend`. The sandbox's git is given nothing but what
     `git_config` and `proxy_env` say, and asks for an ordinary
-    https://github.com URL."""
+    https://github.com URL.
+
+    Then the pushes, in the order an agent would meet them: its own new
+    branch goes, and goes again forced; the branch that was there before
+    it, and a tag, are held until somebody says yes."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".gitconfig").write_text(
@@ -1102,9 +1534,28 @@ def test_a_real_clone_and_a_refused_push_through_everything(
     first = git("rev-parse", "refs/heads/main", cwd=bare).stdout.strip()
 
     backend = Backend(str(root))
-    start(upstreams={"github.com": f"http://127.0.0.1:{backend.port}"},
-          credential=lambda host, path: ("hostuser", "s3cret-token"),
-          resolver=no_lookups)
+    options = {"upstreams": {"github.com":
+                             f"http://127.0.0.1:{backend.port}"},
+               "credential": lambda host, path: ("hostuser", "s3cret-token"),
+               "resolver": no_lookups}
+    gate = start(**options)
+    target = "github.com/owner/name"
+
+    def at(ref):
+        done = git("rev-parse", "-q", "--verify", ref, cwd=bare, check=False)
+        return done.stdout.strip()
+
+    def held(*args):
+        """A push that must be held: nothing reaches the forge, and git
+        says so in words. Returns what git printed."""
+        before = backend.pushes
+        done = git("push", *args, cwd=clone, check=False)
+        assert done.returncode != 0, done.stderr
+        assert backend.pushes == before
+        assert "is held for the user's approval" in done.stderr
+        assert "[remote rejected]" in done.stderr
+        return done.stderr
+
     try:
         # Not on the list yet: refused, and the refusal is on record.
         clone = tmp_path / "clone"
@@ -1121,24 +1572,114 @@ def test_a_real_clone_and_a_refused_push_through_everything(
         assert "https://github.com/owner/name" in (
             clone / ".git" / "config").read_text()
 
-        (clone / "big.bin").write_bytes(os.urandom(300_000))
-        git("add", "big.bin", cwd=clone)
-        git("commit", "-q", "-m", "second", cwd=clone)
-        second = git("rev-parse", "HEAD", cwd=clone).stdout.strip()
+        def commit(name, size=100):
+            (clone / name).write_bytes(os.urandom(size))
+            git("add", name, cwd=clone)
+            git("commit", "-q", "-m", name, cwd=clone)
+            return git("rev-parse", "HEAD", cwd=clone).stdout.strip()
 
-        pushed = git("push", "origin", "main", cwd=clone, check=False)
+        # Listed for reading: no push of any kind, by the URL alone.
+        git("checkout", "-q", "-b", "agent", cwd=clone)
+        work = commit("big.bin", 300_000)
+        pushed = git("push", "origin", "agent", cwd=clone, check=False)
         assert pushed.returncode != 0 and "403" in pushed.stderr
-        assert git("rev-parse", "refs/heads/main",
-                   cwd=bare).stdout.strip() == first
-        assert ("repo", "github.com/owner/name", True) in [
+        assert ("repo", target, True) in [
             (d["kind"], d["target"], d["write"])
             for d in denied_lines(paths.denied)]
 
-        # Approved for writing, with nothing restarted: the same push.
+        # Listed for writing, with nothing restarted: a new branch goes -
+        # a pack too big for one buffer, so git sends it chunked.
         ng.add_repo(paths.allow, "github.com", "owner/name", write=True)
+        git("push", "origin", "agent", cwd=clone)
+        assert at("refs/heads/agent") == work
+        assert backend.chunked == 1
+        assert ng.created_refs(gate.created_path, "github.com",
+                               "owner/name") == {"refs/heads/agent"}
+
+        # The branch is the relay's own, and still is after a restart: it
+        # is pushed to again, and then rewritten and forced.
+        gate.stop()
+        gate = start(**options)
+        more = commit("more")
+        git("push", "origin", "agent", cwd=clone)
+        assert at("refs/heads/agent") == more
+        git("commit", "-q", "--amend", "-m", "rewritten", cwd=clone)
+        forced = git("rev-parse", "HEAD", cwd=clone).stdout.strip()
+        git("push", "--force", "origin", "agent", cwd=clone)
+        assert at("refs/heads/agent") == forced
+        assert ref_denials(paths.denied) == []
+
+        # The branch that was there before the agent was: held.
+        git("checkout", "-q", "main", cwd=clone)
+        second = commit("on-main")
+        said = held("origin", "main")
+        assert "remote: sticky:   update refs/heads/main" in said
+        assert (f"sticky-request --push-ref {target}:refs/heads/main"
+                in said)
+        assert f"sticky-request --push-all {target}" in said
+        assert "main -> main (held for approval)" in said
+        said = held("origin", ":main")
+        assert "remote: sticky:   delete refs/heads/main" in said
+        git("tag", "v1", cwd=clone)
+        said = held("origin", "v1")
+        assert "remote: sticky:   create tag refs/tags/v1" in said
+        # One held ref holds the whole push, the agent's own branch too.
+        git("branch", "-q", "side", cwd=clone)
+        said = held("origin", "side", "main")
+        assert "side -> side (not pushed: another ref" in said
+        assert at("refs/heads/main") == first
+        assert at("refs/heads/side") == "" and at("refs/tags/v1") == ""
+        assert ref_denials(paths.denied) == [
+            (f"{target}:refs/heads/main", "update", "not-approved"),
+            (f"{target}:refs/heads/main", "delete", "not-approved"),
+            (f"{target}:refs/tags/v1", "create", "not-approved")]
+
+        # "Create" is a claim, and the forge holds the client to it: a
+        # push that says main is new, written by hand because git itself
+        # would not, is let through by the relay and refused at the far
+        # end - so creating is not a way to overwrite.
+        empty = b"PACK" + struct.pack(">II", 2, 0)
+        empty += hashlib.sha1(empty).digest()
+        response, text = ask(
+            paths.sock, "POST",
+            f"http://git.sticky/{target}/git-receive-pack",
+            headers={"Content-Type":
+                     "application/x-git-receive-pack-request"},
+            body=push_body([(Z, forced, "refs/heads/main")],
+                           caps="report-status", pack=empty))
+        assert response.status == 200 and b"ng refs/heads/main" in text
+        assert at("refs/heads/main") == first
+        assert ng.created_refs(gate.created_path, "github.com",
+                               "owner/name") == {"refs/heads/agent"}
+        held("origin", "main")
+
+        # Approved by name, with nothing restarted: the same push.
+        ng.allow_ref(paths.allow, "github.com", "owner/name",
+                     "refs/heads/main")
         git("push", "origin", "main", cwd=clone)
-        assert git("rev-parse", "refs/heads/main",
-                   cwd=bare).stdout.strip() == second
+        assert at("refs/heads/main") == second
+        waiting = ng.recent_denials(
+            paths.denied, allowlist=ng.load_allowlist(paths.allow))
+        assert [(d["kind"], d["target"]) for d in waiting] == [
+            ("ref", f"{target}:refs/heads/v1".replace("heads", "tags"))]
+        held("origin", "v1")
+
+        # Its own branch can be deleted, and is then nobody's.
+        git("push", "origin", ":agent", cwd=clone)
+        assert at("refs/heads/agent") == ""
+        assert ng.created_refs(gate.created_path, "github.com",
+                               "owner/name") == set()
+
+        # Everything, for this repository: the tag, and a forced main.
+        ng.allow_all(paths.allow, "github.com", "owner/name")
+        git("push", "origin", "v1", cwd=clone)
+        assert at("refs/tags/v1") == second
+        git("commit", "-q", "--amend", "-m", "main rewritten", cwd=clone)
+        git("push", "--force", "origin", "main", "side", cwd=clone)
+        assert at("refs/heads/main") == git(
+            "rev-parse", "HEAD", cwd=clone).stdout.strip()
+        assert ng.recent_denials(
+            paths.denied, allowlist=ng.load_allowlist(paths.allow)) == []
         # The ssh spelling of the same repository goes the same way.
         assert second in git("ls-remote", "git@github.com:owner/name.git",
                              cwd=clone).stdout
