@@ -799,6 +799,20 @@ delete it (it is rewritten) or add the line yourself:
 RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/00no-sandbox
 ```
 
+A build that gets through `apt-get install` and then stops at `committing
+container … permission denied` is podman keeping its images in a home that is
+on a network filesystem (NFS, CephFS): it masks every mode there, a package's
+`chmod` fails against the mask, and the layer cannot be read back.
+`sticky-chat sandbox` says so on podman's line. The fix is podman's own
+setting, a store on a local disk:
+
+```sh
+podman system reset -f                    # empties the store in your home
+mkdir -p ~/.config/containers
+printf '[storage]\ndriver = "overlay"\ngraphroot = "/var/tmp/%s-containers"\n' \
+  "$USER" > ~/.config/containers/storage.conf
+```
+
 A failed build leaves the base image it pulled in that engine's store and
 nothing else; `podman image prune` or `docker image prune` clears what it got
 through, and the next build picks up from what is left.

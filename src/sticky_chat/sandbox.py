@@ -1409,9 +1409,13 @@ def store_notes(fence: Fence) -> list[str]:
     notes = []
     kind = filesystem_of(root)
     if kind in NETWORK_FS:
+        # Not "slow": seen on CephFS, where the build got through apt and
+        # then could not commit the layer - podman masks every mode to 700
+        # on such a store, a package's `chmod 2775` fails against that, and
+        # the directory it leaves cannot be read back.
         notes.append(f"its images are kept on a network filesystem ({kind}, "
-                     f"{root}): it works, slowly, and says so in a warning "
-                     f"on every start")
+                     f"{root}), where building one fails: point graphroot "
+                     f"in ~/.config/containers/storage.conf at a local disk")
     try:
         probe = root
         while probe != "/" and not os.path.exists(probe):
