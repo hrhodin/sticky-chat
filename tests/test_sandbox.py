@@ -2897,6 +2897,40 @@ class TestTheNetworkIsFencedToo:
         text = cmds.outcome_text(done, False)
         assert "pypi.org (connect)" in text and "Nothing was restarted" in text
 
+    def test_a_held_push_is_a_row_and_a_tick_lets_it_by(self, box, sticky,
+                                                        tmp_path):
+        cmds = sticky.commands
+        key = "p" * 16
+        allow, denied, _ = box.net_files(key)
+        os.makedirs(os.path.dirname(allow))
+        box.netgate.add_repo(allow, "github.com", "o/n", True)
+        box.netgate.DeniedLog(denied).record(
+            "ref", "github.com/o/n:refs/heads/main", True,
+            reason="not-approved", action="update")
+        assert box.net_target("pushref", "github.com/O/N:refs/tags/*") == \
+            ("ref", "github.com/o/n:refs/tags/*", True)
+        assert box.net_target("pushall", "github.com/o/n") == \
+            ("all", "github.com/o/n", True)
+        assert box.net_target("pushref", "github.com/o/n") is None
+        items = box.net_items(key, [("all", "github.com/o/n", True)])
+        assert [(i["group"], i["kind"], i["label"], i["on"])
+                for i in items] == [
+            ("network: allowed now", "repo", "github.com/o/n", True),
+            ("network: asked for", "all", "github.com/o/n", True),
+            ("network: tried and refused", "ref",
+             "github.com/o/n:refs/heads/main", False)]
+        assert "would update it" in items[2]["note"]
+        done = cmds.apply_items("/p", items, {1, 3}, net=key)
+        [repo] = box.netgate.load_allowlist(allow)["repos"]
+        assert repo.get("refs") == ["refs/heads/main"] and not repo.get("all")
+        assert done["net"] == ["github.com/o/n:refs/heads/main (push ref)"]
+        assert done["refused"] == ["github.com/o/n"], "push-all was unticked"
+        again = box.net_items(key)
+        assert [(i["kind"], i["held"]) for i in again] == [
+            ("repo", True), ("ref", True)], "and it is not listed as refused"
+        cmds.apply_items("/p", again, {1}, net=key)
+        assert not box.netgate.load_allowlist(allow)["repos"][0].get("refs")
+
     def test_a_gate_is_started_for_a_line_that_needs_one(self, box, sticky,
                                                          tmp_path):
         box.set_net(True)

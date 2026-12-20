@@ -1052,6 +1052,15 @@ again; tabs already open keep what they have):
   and `codeberg.org` URLs work unchanged, but only for repositories on the
   list, with fetching and pushing allowed apart. Your credential is added
   on the host and never enters the container;
+- **a push is read before it is passed on.** With push approved, the agent
+  may create branches and change or delete the ones it created through the
+  relay. A push that would change or delete any other branch, or touch a
+  tag, is held: git prints what it would do and how to ask, and the ref
+  appears on the `C-g G` screen under *tried and refused*. Tick it to
+  allow that ref, or the repository's `push any` row to allow everything
+  (force, delete, tags) from then on; the agent pushes again. The relay
+  cannot tell a forced update from an ordinary one to an existing branch,
+  so both are held alike;
 - the agent asks the same way it asks for a path:
   `sticky-request --net pypi.org --repo github.com/owner/name --repo-write
   github.com/owner/other --why ...`. The rows appear on the `C-g G` screen

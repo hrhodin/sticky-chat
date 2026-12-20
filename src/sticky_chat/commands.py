@@ -3439,7 +3439,7 @@ def apply_items(project: str, items: list[dict], checked: set,
             "net": [], "net_withdrawn": []}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
-        if item.get("kind") in ("host", "repo"):
+        if item.get("kind") in ("host", "repo", "ref", "all"):
             # The gate reads its list again by itself: nothing restarts.
             what = apply_net(net, item, ticked, read_only) if net else ""
             said = f"{item['label']} ({item['mode']})"

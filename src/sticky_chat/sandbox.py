@@ -1618,6 +1618,10 @@ while [ $# -gt 0 ]; do
 " ;;
     --repo-write) shift; list="${list}repow	$1
 " ;;
+    --push-ref) shift; list="${list}pushref	$1
+" ;;
+    --push-all) shift; list="${list}pushall	$1
+" ;;
     /*) list="$list$mode	$1
 " ;;
     *) why="$*"; break ;;
@@ -1625,7 +1629,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$list" ]; then
-  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--why reason]" >&2
+  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--why reason]" >&2
   exit 2
 fi
 dir="$HOME/%s"
@@ -1675,6 +1679,10 @@ same way - a host, a repository to fetch, or one to push to:
     {command} --net pypi.org --repo github.com/owner/name --repo-write github.com/owner/other --why the reason
 
 Git URLs for the usual hosts work unchanged once the repository is approved.
+With push approved you can create branches and change the ones you created.
+A push that would change or delete any other branch, or touch a tag, is
+held, and git prints the command to ask for it (`--push-ref` for that one
+ref, `--push-all` for the repository); push again once it is approved.
 Network approvals take effect at once and restart nothing.
 {BRIEF_END}
 """
@@ -1830,7 +1838,8 @@ def requests_for(home: str, project: str) -> list[dict]:
         items, net = [], []
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
-            if tab and mode in ("net", "repo", "repow"):
+            if tab and mode in ("net", "repo", "repow", "pushref",
+                                "pushall"):
                 wanted = net_target(mode, path.strip())
                 if wanted and wanted not in net:
                     net.append(wanted)
@@ -2127,12 +2136,22 @@ def net_target(mode: str, text: str):
         entry = netgate.parse_entry(text)
         return ("host", netgate.format_entry(*entry), False) if entry \
             else None
-    text = text.split("://", 1)[-1]
+    # Also `pushref`, to change one ref a push was held over, and `pushall`,
+    # to push anything at all to a repository.
+    text, ref = text.split("://", 1)[-1], ""
+    if mode == "pushref":
+        text, colon, ref = text.partition(":")
+        if not colon or not netgate.valid_ref_pattern(ref):
+            return None
     host, slash, path = text.partition("/")
     repo = netgate.normalize_repo(path) if slash else None
     host = netgate.normalize_host(host)
     if not repo or not netgate.valid_name(host):
         return None
+    if mode == "pushref":
+        return ("ref", f"{host}/{repo}:{ref}", True)
+    if mode == "pushall":
+        return ("all", f"{host}/{repo}", True)
     return ("repo", f"{host}/{repo}", mode == "repow")
 
 
@@ -2144,18 +2163,31 @@ def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
     allow, denied, _ = net_files(key)
     current = netgate.load_allowlist(allow)
 
-    def row(group, kind, target, write, on, held):
+    def row(group, kind, target, write, on, held, action=""):
         return {"group": group, "label": target, "kind": kind,
-                "mode": ("connect" if kind == "host" else
-                         "fetch+push" if write else "fetch"),
-                "note": "", "on": on, "write": write, "held": held,
-                "missing": False}
+                "mode": {"host": "connect", "ref": "push ref",
+                         "all": "push any"}.get(
+                             kind, "fetch+push" if write else "fetch"),
+                "note": {"repo": "(new branches, and its own)" if write
+                         else "",
+                         "ref": f"(held: would {action} it)" if action
+                         else "(any change to it)",
+                         "all": "(force, delete, tags: everything)"}.get(
+                             kind, ""),
+                "on": on, "write": write, "held": held, "missing": False}
 
     items = [row("network: allowed now", "host", entry, False, True, True)
              for entry in current["hosts"]]
-    items += [row("network: allowed now", "repo",
-                  f"{repo['host']}/{repo['path']}", bool(repo.get("write")),
-                  True, True) for repo in current["repos"]]
+    for repo in current["repos"]:
+        name = f"{repo['host']}/{repo['path']}"
+        items.append(row("network: allowed now", "repo", name,
+                         bool(repo.get("write")), True, True))
+        for ref in repo.get("refs") or []:
+            items.append(row("network: allowed now", "ref", f"{name}:{ref}",
+                             True, True, True))
+        if repo.get("all"):
+            items.append(row("network: allowed now", "all", name, True,
+                             True, True))
     have = {(item["kind"], item["label"]): item["write"] for item in items}
 
     def fresh(kind, target, write):
@@ -2170,9 +2202,14 @@ def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
     for item in netgate.recent_denials(denied, allowlist=current):
         kind, target = item.get("kind"), item.get("target", "")
         write = bool(item.get("write"))
-        if kind in ("host", "repo") and fresh(kind, target, write):
+        action = item.get("action") or ""
+        if kind == "ref" and target.endswith(":*"):
+            # A push the gate could not read: only "anything" lets it by.
+            kind, target, action = "all", target[:-2], ""
+        if kind in ("host", "repo", "ref", "all") \
+                and fresh(kind, target, write):
             items.append(row("network: tried and refused", kind, target,
-                             write, False, False))
+                             write, False, False, action))
             have[(kind, target)] = write
     return items
 
@@ -2191,6 +2228,16 @@ def apply_net(key: str, item: dict, ticked: bool,
             return "granted" if netgate.add_host(allow, item["label"]) else ""
         return ""
     host, _, repo = item["label"].partition("/")
+    if item["kind"] in ("ref", "all"):
+        if item["held"] == ticked or read_only:
+            return ""
+        if item["kind"] == "all":
+            changed = netgate.allow_all(allow, host, repo, ticked)
+        else:
+            repo, _, ref = repo.partition(":")
+            changed = (netgate.allow_ref if ticked else netgate.disallow_ref)(
+                allow, host, repo, ref)
+        return ("granted" if ticked else "withdrawn") if changed else ""
     if item["held"] and not ticked:
         return "withdrawn" if netgate.remove_repo(allow, host, repo) else ""
     if not item["held"] and ticked:
