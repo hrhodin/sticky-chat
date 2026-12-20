@@ -339,7 +339,7 @@ bind A run-shell -b '@BIN@ auto --forever --socket "#{socket_path}" --pane "#{pa
 # the sidebar and the notes stay exactly where they are while the pane is
 # respawned under them. The conversation is carried across first, and the tab
 # refuses to move rather than arrive without it.
-bind B run-shell -b '@BIN@ refence --sandbox docker --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
+bind B run-shell -b '@BIN@ refence --sandbox default --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 bind b run-shell -b '@BIN@ refence --sandbox off --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 # G for grant: a fenced agent that needs one more folder - the dataset on
 # the shared drive, the checkout next door - gets it without the tab closing.

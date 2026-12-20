@@ -2688,7 +2688,20 @@ def cmd_refence(args) -> int:
     if not pane or not tm.pane_exists(pane):
         tell(tm, args.client, "no tab here to move")
         return 1
-    want = fence_named(getattr(args, "sandbox", "") or "")
+    asked = (getattr(args, "sandbox", "") or "").strip().lower()
+    if asked == "default":
+        # What `C-g B` says, because the key cannot know which engine this
+        # machine has: the sandbox chosen for new tabs, and where that is
+        # none, the first one that works here. It used to say docker, which
+        # on a machine with only podman was a key that could only refuse.
+        chosen = remembered()
+        asked = (chosen if chosen and chosen != OFF.name
+                 else suggested_fence())
+        if asked == OFF.name:
+            tell(tm, args.client, "no sandbox is available on this machine: "
+                                  "see sticky-chat sandbox")
+            return 1
+    want = fence_named(asked)
     if not want:
         die(f"say which fence to move to: {fence_choices()}")
     agent = agent_of(tm, pane)

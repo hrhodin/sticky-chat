@@ -326,7 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = common(sub.add_parser(
         "refence", help="move a running tab into a box, or out of one"))
     p.add_argument("--sandbox", metavar="HOW", required=True,
-                   help=f"which fence to move it behind: {fence_choices()}")
+                   help=f"which fence to move it behind: {fence_choices()}; "
+                        "or `default`, the one new tabs open in")
     p.add_argument("--sandbox-image", metavar="IMAGE",
                    help=f"the container image to run in "
                         f"(default {DEFAULT_IMAGE})")

@@ -1953,3 +1953,47 @@ class TestEachFenceDescribesItself:
             assert row.startswith(cmds.DIM) and row.endswith(cmds.RESET)
         for fence in (cmds.FENCES[1], cmds.FENCES[2], cmds.BWRAP):
             assert fence.blurb not in out and fence.costs[:30] not in out
+
+
+class TestTheBoxKeyUsesTheSandboxThisMachineHas:
+
+    def test_the_key_asks_for_the_default_and_not_for_docker(self):
+        """A machine with only podman had a `C-g B` that could only refuse."""
+        from sticky_chat.config import CONFIG_TEMPLATE
+        key = [line for line in CONFIG_TEMPLATE.splitlines()
+               if line.startswith("bind B ")]
+        assert len(key) == 1 and "--sandbox default" in key[0]
+
+    def test_default_is_the_one_chosen_or_the_first_that_works(
+            self, sticky, monkeypatch):
+        import argparse
+        cmds, seen = sticky.commands, []
+
+        class Stop(Exception):
+            pass
+
+        class FakeTmux:
+            def __init__(self, socket):
+                pass
+
+            def pane_exists(self, pane):
+                return True
+
+        def stop(tm, pane):
+            raise Stop
+
+        monkeypatch.setattr(cmds, "Tmux", FakeTmux)
+        monkeypatch.setattr(cmds, "claude_pane", lambda tm, pane: pane)
+        monkeypatch.setattr(cmds, "agent_of", stop)
+        real = cmds.fence_named
+        monkeypatch.setattr(cmds, "fence_named",
+                            lambda name: seen.append(name) or real(name))
+        monkeypatch.setattr(cmds, "suggested_fence", lambda: "docker")
+        args = argparse.Namespace(socket="s", pane="%1", sandbox="default",
+                                  client=None, project=None)
+        with pytest.raises(Stop):
+            cmds.cmd_refence(args)
+        sticky.sandbox.remember("podman")
+        with pytest.raises(Stop):
+            cmds.cmd_refence(args)
+        assert seen == ["docker", "podman"]

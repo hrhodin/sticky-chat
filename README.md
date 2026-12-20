@@ -877,7 +877,8 @@ back in its container.
 
 ### Boxing a tab you are already in
 
-`C-g B` moves the tab you are in into a container; `C-g b` brings it back
+`C-g B` moves the tab you are in into the sandbox new tabs open in (or, with
+none chosen, the first one this machine can run); `C-g b` brings it back
 out. Nothing around it moves: the same window in the same place, the same
 sidebar, the same notes in the same store, the same conversation. tmux
 respawns the pane rather than opening a tab, which is what keeps the pane and
