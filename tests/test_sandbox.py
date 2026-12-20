@@ -2945,3 +2945,238 @@ class TestAFencedTabWearsALock:
         assert said == [("@sticky_home", box.agent_home("claude")),
                         ("@sticky_fenced", "1"), ("@sticky_home", ""),
                         ("@sticky_fenced", "")]
+
+
+class TestTheGpuUnderWindows:
+    """EXPERIMENTAL, and nothing here has seen a card: WSL2 was not in
+    reach, so what is held is the decision - which route a machine that
+    looks like this takes, and the words that route puts on the line. That
+    the words end in a working `nvidia-smi` is what the documentation says
+    and nothing here checks."""
+
+    @pytest.fixture(autouse=True)
+    def nothing_remembered(self, box, monkeypatch):
+        monkeypatch.setattr(box, "_GPU_TOOLKIT", {})
+        monkeypatch.delenv(box.WSL_GPU_ENV, raising=False)
+
+    @pytest.fixture
+    def wsl(self, box, monkeypatch):
+        """A WSL2 with an NVIDIA card and no toolkit for either engine."""
+        monkeypatch.setattr(box, "gpu_devices", lambda: [])
+        monkeypatch.setattr(box, "on_wsl", lambda: True)
+        monkeypatch.setattr(box, "wsl_gpu", lambda: True)
+        monkeypatch.setattr(box, "cdi_names_gpu", lambda: False)
+        monkeypatch.setattr(box, "docker_takes_gpus", lambda cli: False)
+        monkeypatch.setattr(box.os.path, "isfile",
+                            lambda path: path.endswith("/nvidia-smi"))
+
+    # ------------------------------------------------------- detection
+
+    def test_wsl_is_an_interop_entry_or_microsofts_kernel(self, box,
+                                                          tmp_path):
+        release, interop = tmp_path / "osrelease", tmp_path / "WSLInterop"
+        none = (str(tmp_path / "absent"),)
+        release.write_text("6.8.0-45-generic\n")
+        assert not box.on_wsl(str(release), none, "linux")
+        release.write_text("5.15.153.1-microsoft-standard-WSL2\n")
+        assert box.on_wsl(str(release), none, "linux")
+        assert not box.on_wsl(str(release), none, "darwin"), \
+            "whatever the files say"
+        interop.write_text("enabled\n")
+        assert box.on_wsl(str(tmp_path / "absent"), (str(interop),), "linux")
+        assert not box.on_wsl(str(tmp_path / "absent"), none, "linux")
+
+    def test_the_card_is_a_device_and_nvidias_libraries(self, box, tmp_path):
+        lib = tmp_path / "wsl"
+        (lib / "lib").mkdir(parents=True)
+        assert not box.wsl_gpu(str(tmp_path / "dxg"), str(lib))
+        plain = tmp_path / "dxg"
+        plain.write_text("")
+        (lib / "lib" / "libnvidia-ml.so.1").write_text("")
+        assert not box.wsl_gpu(str(plain), str(lib)), "a file is no device"
+        assert box.wsl_gpu(os.devnull, str(lib))
+        (lib / "lib" / "libnvidia-ml.so.1").unlink()
+        assert not box.wsl_gpu(os.devnull, str(lib)), \
+            "/dev/dxg is there for any vendor's card"
+
+    def test_a_cdi_spec_has_to_name_nvidias_cards(self, box, tmp_path):
+        etc, run = tmp_path / "etc-cdi", tmp_path / "run-cdi"
+        dirs = (str(etc), str(run))
+        assert not box.cdi_names_gpu(dirs), "no directories at all"
+        etc.mkdir()
+        (etc / "other.yaml").write_text("kind: vendor.example/net\n")
+        (etc / "notes.txt").write_text("kind: nvidia.com/gpu\n")
+        assert not box.cdi_names_gpu(dirs)
+        run.mkdir()
+        (run / "nvidia.yaml").write_text(
+            "cdiVersion: 0.5.0\nkind: nvidia.com/gpu\ndevices:\n"
+            "- name: all\n")
+        assert box.cdi_names_gpu(dirs)
+
+    def test_docker_is_asked_what_runtimes_it_has(self, box):
+        def answering(text, code=0):
+            def run(words, **how):
+                assert words[:2] == ["docker", "info"]
+                assert how["timeout"] <= 5, "somebody is waiting for a tab"
+                return subprocess.CompletedProcess(words, code, text, "")
+            return run
+
+        plain = 'Ubuntu 24.04.1 LTS\n{"io.containerd.runc.v2":{},"runc":{}}'
+        assert not box.docker_takes_gpus("docker", answering(plain))
+        assert box.docker_takes_gpus("docker", answering(
+            'Ubuntu 24.04.1 LTS\n{"nvidia":{"path":"nvidia-container-'
+            'runtime"},"runc":{"path":"runc"}}'))
+        assert box.docker_takes_gpus("docker", answering(
+            'Docker Desktop\n{"runc":{"path":"runc"}}'))
+        assert not box.docker_takes_gpus("docker", answering(
+            'Docker Desktop\n', code=1)), "an error is not an answer"
+
+    def test_no_answer_is_a_no_and_never_an_exception(self, box):
+        def hangs(words, **how):
+            raise subprocess.TimeoutExpired(words, how["timeout"])
+
+        def missing(words, **how):
+            raise FileNotFoundError(words[0])
+
+        assert not box.docker_takes_gpus("docker", hangs)
+        assert not box.docker_takes_gpus("docker", missing)
+
+    def test_docker_is_asked_once(self, box, wsl, monkeypatch):
+        asked = []
+        monkeypatch.setattr(box, "docker_takes_gpus",
+                            lambda cli: asked.append(cli) or True)
+        assert box.gpu_args(box.DOCKER) == box.gpu_args(box.DOCKER)
+        assert asked == ["docker"]
+
+    # ---------------------------------------------------------- routes
+
+    def test_a_docker_with_the_toolkit_is_asked_for_all_gpus(self, box, wsl,
+                                                             monkeypatch):
+        monkeypatch.setattr(box, "docker_takes_gpus", lambda cli: True)
+        assert box.gpu_route(box.DOCKER) == "toolkit"
+        assert box.gpu_args(box.DOCKER) == ["--gpus", "all"]
+        assert box.gpu_route(box.PODMAN) == "manual", \
+            "docker's runtime says nothing about podman"
+
+    def test_a_podman_with_a_cdi_spec_is_given_the_cdi_device(self, box, wsl,
+                                                              monkeypatch):
+        monkeypatch.setattr(box, "cdi_names_gpu", lambda: True)
+        assert box.gpu_route(box.PODMAN) == "cdi"
+        assert box.gpu_args(box.PODMAN) == ["--device", "nvidia.com/gpu=all"]
+        assert box.gpu_route(box.DOCKER) == "manual", \
+            "and a spec for podman nothing about docker"
+
+    def test_no_toolkit_is_the_device_and_the_libraries_by_hand(self, box,
+                                                                wsl):
+        words = ["--device", "/dev/dxg",
+                 "-v", "/usr/lib/wsl:/usr/lib/wsl:ro",
+                 "-e", "LD_LIBRARY_PATH=/usr/lib/wsl/lib",
+                 "-v", "/usr/lib/wsl/lib/nvidia-smi:/usr/bin/nvidia-smi:ro"]
+        assert box.gpu_route(box.DOCKER) == "manual"
+        assert box.gpu_args(box.DOCKER) == words
+        assert box.gpu_args(box.PODMAN) == words
+
+    def test_a_docker_that_does_not_answer_falls_back(self, box,
+                                                      monkeypatch):
+        """Through the real question this time, with the engine hanging."""
+        monkeypatch.setattr(box, "gpu_devices", lambda: [])
+        monkeypatch.setattr(box, "on_wsl", lambda: True)
+        monkeypatch.setattr(box, "wsl_gpu", lambda: True)
+
+        def hangs(words, **how):
+            raise subprocess.TimeoutExpired(words, how["timeout"])
+
+        monkeypatch.setattr(box.subprocess, "run", hangs)
+        assert box.gpu_args(box.DOCKER)[:2] == ["--device", "/dev/dxg"]
+
+    def test_a_namespace_needs_only_the_device(self, box, wsl):
+        """Its /usr and /etc are the host's, libraries and loader entry."""
+        assert box.gpu_args(box.BWRAP) == ["--dev-bind", "/dev/dxg",
+                                           "/dev/dxg"]
+
+    def test_a_tabs_line_carries_it_and_still_reads_back(self, box, sticky,
+                                                         wsl, monkeypatch):
+        line = box.refence("claude --resume abc", box.PODMAN, "/p",
+                           sticky.CLAUDE)
+        assert "--device /dev/dxg" in line
+        assert "LD_LIBRARY_PATH=/usr/lib/wsl/lib" in line
+        assert box.fenced_by(line) == "podman"
+        assert box.inner_command(line) == "claude --resume abc"
+        monkeypatch.setattr(box, "docker_takes_gpus", lambda cli: True)
+        line = box.refence("claude --resume abc", box.DOCKER, "/p",
+                           sticky.CLAUDE)
+        assert "--gpus all" in line
+        assert box.inner_command(line) == "claude --resume abc"
+
+    # ------------------------------------------------ and where it is not
+
+    def test_linux_with_device_files_is_what_it_always_was(self, box, wsl,
+                                                           monkeypatch):
+        """/dev/nvidia* wins, and the toolkit is not so much as asked."""
+        lib = "/usr/lib/x86_64-linux-gnu"
+        monkeypatch.setattr(box, "gpu_devices", lambda: ["/dev/nvidia0"])
+        monkeypatch.setattr(box, "gpu_libraries", lambda: [
+            (f"{lib}/libcuda.so.595.71.05", f"{lib}/libcuda.so.1")])
+        monkeypatch.setattr(box.shutil, "which", lambda name: None)
+        monkeypatch.setattr(box.os.path, "realpath", lambda path: path)
+
+        def never(*args):
+            raise AssertionError("asked about a toolkit")
+
+        monkeypatch.setattr(box, "docker_takes_gpus", never)
+        monkeypatch.setattr(box, "cdi_names_gpu", never)
+        assert box.gpu_args(box.DOCKER) == [
+            "--device", "/dev/nvidia0",
+            "-v", f"{lib}/libcuda.so.595.71.05:{lib}/libcuda.so.1:ro"]
+        assert box.gpu_args(box.BWRAP) == ["--dev-bind", "/dev/nvidia0",
+                                           "/dev/nvidia0"]
+        assert box.gpu_route(box.DOCKER) == "devices"
+        assert box.gpu_note(box.DOCKER) == (
+            "GPU access: 1 NVIDIA device files and the host's driver "
+            "libraries are passed in"), "the sentence it always printed"
+
+    def test_a_mac_gets_nothing(self, box, monkeypatch):
+        """Really asked, with only the platform faked: no engine is run."""
+        monkeypatch.setattr(box.sys, "platform", "darwin")
+
+        def never(*args, **how):
+            raise AssertionError("an engine was asked")
+
+        monkeypatch.setattr(box.subprocess, "run", never)
+        for fence in (box.DOCKER, box.PODMAN, box.BWRAP, box.OFF):
+            assert box.gpu_args(fence) == []
+            assert box.gpu_route(fence) == ""
+            assert box.gpu_note(fence) == ""
+
+    def test_nothing_detected_is_nothing_passed(self, box, wsl, monkeypatch):
+        monkeypatch.setattr(box, "docker_takes_gpus", lambda cli: True)
+        assert box.gpu_args(box.OFF) == [], "no fence, no words"
+        monkeypatch.setattr(box, "wsl_gpu", lambda: False)
+        assert box.gpu_args(box.DOCKER) == [], "WSL with no NVIDIA card"
+        monkeypatch.setattr(box, "wsl_gpu", lambda: True)
+        monkeypatch.setattr(box, "on_wsl", lambda: False)
+        assert box.gpu_args(box.DOCKER) == [], "a Linux with no card"
+
+    def test_it_can_be_turned_off_or_kept_to_the_manual_route(self, box, wsl,
+                                                              monkeypatch):
+        monkeypatch.setattr(box, "docker_takes_gpus", lambda cli: True)
+        monkeypatch.setenv(box.WSL_GPU_ENV, "manual")
+        assert box.gpu_route(box.DOCKER) == "manual"
+        monkeypatch.setenv(box.WSL_GPU_ENV, "off")
+        for fence in (box.DOCKER, box.PODMAN, box.BWRAP):
+            assert box.gpu_args(fence) == []
+            assert box.gpu_note(fence) == ""
+
+    def test_the_status_line_names_the_route_and_says_experimental(
+            self, box, wsl, monkeypatch):
+        note = box.gpu_note(box.PODMAN)
+        assert "EXPERIMENTAL" in note and "by hand" in note
+        assert "/dev/dxg" in note
+        monkeypatch.setattr(box, "cdi_names_gpu", lambda: True)
+        note = box.gpu_note(box.PODMAN)
+        assert "EXPERIMENTAL" in note and "nvidia.com/gpu=all" in note
+        monkeypatch.setattr(box, "docker_takes_gpus", lambda cli: True)
+        note = box.gpu_note(box.DOCKER)
+        assert "EXPERIMENTAL" in note and "--gpus all" in note
+        assert "EXPERIMENTAL" in box.gpu_note(box.BWRAP)
+        assert box.gpu_note(box.OFF) == ""

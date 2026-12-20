@@ -71,6 +71,7 @@ from .sandbox import (
     fenced_by,
     gpu_args,
     gpu_devices,
+    gpu_note,
     grant,
     granted,
     home_of,
@@ -3856,10 +3857,8 @@ def cmd_sandbox(args) -> int:
                              f"tested just now: failed: {tried}", width, 3):
                 print(f"  {'':<8} {line}")
         notes = store_notes(fence)
-        if gpu_args(fence):
-            notes.insert(0, f"GPU access: {len(gpu_devices())} NVIDIA "
-                            f"device files and the host's driver libraries "
-                            f"are passed in")
+        if gpu_note(fence):
+            notes.insert(0, gpu_note(fence))
         if fence.keep_id and one_uid(fence.cli):
             notes.insert(0, "the agent runs as root inside the container, "
                             "which corresponds to your own account on the "

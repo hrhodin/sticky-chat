@@ -213,6 +213,8 @@ from .sandbox import (
     gpu_args,
     gpu_devices,
     gpu_libraries,
+    gpu_note,
+    gpu_route,
     grant,
     grant_args,
     granted,

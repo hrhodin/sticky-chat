@@ -2267,8 +2267,15 @@ def gpu_args(fence: Fence) -> list[str]:
 
     A namespace needs only the devices: its /usr is the host's, so the
     libraries are already where they always were.
+
+    Under WSL2 there are no such nodes and the words are `wsl_gpu_args`'s,
+    which are experimental.
     """
     devices = gpu_devices()
+    if not devices and fence is not OFF:
+        # No device nodes is also what Windows looks like from inside
+        # WSL2, where the card comes another way. Experimental.
+        return wsl_gpu_args(gpu_route(fence))
     if not devices or fence is OFF:
         return []
     words: list[str] = []
@@ -2286,6 +2293,219 @@ def gpu_args(fence: Fence) -> list[str]:
     if smi:
         words += ["-v", f"{os.path.realpath(smi)}:/usr/bin/nvidia-smi:ro"]
     return words
+
+
+# ------------------------------------------------- the gpu, under windows
+#
+# EXPERIMENTAL, and written from documentation alone: on a Mac, with no
+# NVIDIA card and no Windows in reach. Nothing below has opened a tab on
+# real hardware. What the tests hold is the decision - which route, which
+# words - and not that any of the routes ends in a working `nvidia-smi`.
+#
+# Under WSL2 sticky runs inside the Linux distribution, so the platform is
+# "linux", and none of the above applies: there is no /dev/nvidia*. The
+# card is the Windows driver's, reached through one paravirtual device,
+# /dev/dxg, and the user-space half is mapped in by WSL under /usr/lib/wsl:
+# `lib` holds libcuda.so.1, libnvidia-ml.so.1, libdxcore.so, libd3d12.so
+# and nvidia-smi, `drivers` the Windows driver store they are links into.
+WSL_DXG = "/dev/dxg"
+WSL_LIB = "/usr/lib/wsl"
+WSL_INTEROP = ("/proc/sys/fs/binfmt_misc/WSLInterop",
+               "/proc/sys/fs/binfmt_misc/WSLInterop-late")
+WSL_RELEASE = "/proc/sys/kernel/osrelease"
+# What says the card behind /dev/dxg is an NVIDIA one. The device is there
+# for any vendor's card, and asking an engine for NVIDIA's on a machine
+# without one is a tab that will not open.
+WSL_NVIDIA = ("lib/libnvidia-ml.so.1", "lib/libcuda.so.1")
+# Where an engine reads Container Device Interface specs, which is how
+# podman is told what "nvidia.com/gpu=all" means. The toolkit writes
+# /var/run/cdi/nvidia.yaml; a spec made by hand usually goes to /etc/cdi.
+CDI_DIRS = ("/etc/cdi", "/var/run/cdi")
+CDI_KIND = "nvidia.com/gpu"
+# A way out, since none of this has been run: `off` passes nothing, and
+# `manual` skips the toolkit even where one is found. Read from the
+# environment of whoever composes the line.
+WSL_GPU_ENV = "STICKY_WSL_GPU"
+# How long docker gets to say what runtimes it has. Short, because the line
+# is composed while somebody waits for a tab; no answer is a no.
+GPU_ASK_TIMEOUT = 3
+
+_GPU_TOOLKIT: dict[str, bool] = {}
+_GPU_ASKING = threading.Lock()
+
+
+def on_wsl(release: str = WSL_RELEASE,
+           interop: tuple[str, ...] = WSL_INTEROP,
+           platform: str = "") -> bool:
+    """Whether this Linux is one Windows is running: WSL's interop entry is
+    registered, or the kernel calls itself Microsoft's. Either version of
+    WSL answers yes; it is /dev/dxg, asked for separately, that only the
+    second has."""
+    if (platform or sys.platform) != "linux":
+        return False
+    if any(os.path.exists(path) for path in interop):
+        return True
+    try:
+        with open(release, encoding="utf-8", errors="replace") as handle:
+            return "microsoft" in handle.read(200).lower()
+    except OSError:
+        return False
+
+
+def wsl_gpu(dxg: str = WSL_DXG, lib: str = WSL_LIB) -> bool:
+    """Whether WSL2 is offering an NVIDIA card: the paravirtual device is
+    there, and so is the NVIDIA half of what WSL maps in beside it."""
+    try:
+        if not stat.S_ISCHR(os.stat(dxg).st_mode):
+            return False
+    except OSError:
+        return False
+    return any(os.path.exists(os.path.join(lib, name))
+               for name in WSL_NVIDIA)
+
+
+def cdi_names_gpu(dirs: tuple[str, ...] = CDI_DIRS) -> bool:
+    """Whether a CDI spec here describes NVIDIA's cards. Read as text and
+    not parsed: the specs are YAML as often as JSON, there is no YAML in
+    the standard library, and the kind is one unmistakable string."""
+    for where in dirs:
+        try:
+            names = sorted(os.listdir(where))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith((".yaml", ".yml", ".json")):
+                continue
+            try:
+                with open(os.path.join(where, name), encoding="utf-8",
+                          errors="replace") as handle:
+                    # The kind is in the first lines; a megabyte is a spec
+                    # with every library of the driver listed after it.
+                    if CDI_KIND in handle.read(1 << 20):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def docker_takes_gpus(cli: str = DOCKER.cli, run=None,
+                      timeout: float = GPU_ASK_TIMEOUT) -> bool:
+    """Whether `docker run --gpus all` has something behind it: the daemon
+    is Docker Desktop, which carries NVIDIA's runtime itself, or it lists
+    an `nvidia` runtime, which is what installing the NVIDIA Container
+    Toolkit and running `nvidia-ctk runtime configure` leaves behind.
+    Anything else - no docker, no answer in time, an error - is a no."""
+    try:
+        done = (run or subprocess.run)(
+            [cli, "info", "--format",
+             "{{.OperatingSystem}}\n{{json .Runtimes}}"],
+            capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if done.returncode:
+        return False
+    system, _, runtimes = (done.stdout or "").partition("\n")
+    return "Docker Desktop" in system or '"nvidia"' in runtimes
+
+
+def gpu_toolkit(fence: Fence) -> bool:
+    """Whether NVIDIA's toolkit is set up for this fence's engine. Asked of
+    docker once per process and remembered, since asking is a round trip
+    to the daemon; podman's answer is a directory listing and is not."""
+    if fence.cli == PODMAN.cli:
+        return cdi_names_gpu()
+    if fence.cli != DOCKER.cli:
+        return False
+    with _GPU_ASKING:
+        if fence.cli not in _GPU_TOOLKIT:
+            _GPU_TOOLKIT[fence.cli] = docker_takes_gpus(fence.cli)
+        return _GPU_TOOLKIT[fence.cli]
+
+
+def gpu_route(fence: Fence) -> str:
+    """Which way the card goes in, as one word. Empty when it does not.
+
+    `devices` is the native Linux way above and always wins where there are
+    /dev/nvidia* nodes. The rest are WSL2's and experimental: `toolkit`
+    (docker's `--gpus all`), `cdi` (podman's CDI device), `manual` (the
+    device and WSL's libraries by hand, for an engine with no toolkit), and
+    `dxg` for the namespace fence, which needs only the device.
+    """
+    if fence is OFF or not (fence is BWRAP or fence.cli):
+        return ""
+    if gpu_devices():
+        return "devices"
+    wanted = os.environ.get(WSL_GPU_ENV, "").strip().lower()
+    if wanted == "off" or not (on_wsl() and wsl_gpu()):
+        return ""
+    if fence is BWRAP:
+        return "dxg"
+    if wanted != "manual" and gpu_toolkit(fence):
+        return "cdi" if fence.cli == PODMAN.cli else "toolkit"
+    return "manual"
+
+
+def wsl_gpu_args(route: str) -> list[str]:
+    """The words for one of WSL2's routes. EXPERIMENTAL: see the top of
+    this section; none of these lines has been run.
+
+    `toolkit` and `cdi` are the supported ones. Docker's documentation and
+    Microsoft's and NVIDIA's WSL guides all give `--gpus all` (and NVIDIA's
+    says it is the only form WSL takes: no picking a card by index);
+    NVIDIA's CDI page gives `--device nvidia.com/gpu=all` for podman. The
+    toolkit then does what the manual route attempts, and knows which files
+    of the driver store this driver version needs.
+
+    `manual` is what Microsoft's WSLg container notes say a container
+    needs for the vGPU: /dev/dxg, /usr/lib/wsl mounted, and
+    /usr/lib/wsl/lib on LD_LIBRARY_PATH. Their example also passes `--gpus
+    all`, so it is not shown standing alone; and the one public report of
+    doing it by hand under podman (microsoft/WSL#8666) got `nvidia-smi` to
+    see the card and a CUDA sample to find none. So: expect `nvidia-smi`,
+    hope for CUDA, and install the toolkit if it matters. The whole
+    directory is mounted rather than sonames as on Linux, because the files
+    in `lib` lead into `drivers` and the pair only works together.
+
+    `dxg` is the namespace's: its /usr and /etc are the host's, so the
+    libraries and the loader's entry for them are already there.
+    """
+    if route == "toolkit":
+        return ["--gpus", "all"]
+    if route == "cdi":
+        return ["--device", f"{CDI_KIND}=all"]
+    if route == "dxg":
+        return ["--dev-bind", WSL_DXG, WSL_DXG]
+    if route != "manual":
+        return []
+    words = ["--device", WSL_DXG, "-v", f"{WSL_LIB}:{WSL_LIB}:ro",
+             "-e", f"LD_LIBRARY_PATH={WSL_LIB}/lib"]
+    smi = os.path.join(WSL_LIB, "lib", "nvidia-smi")
+    if os.path.isfile(smi):
+        words += ["-v", f"{smi}:/usr/bin/nvidia-smi:ro"]
+    return words
+
+
+def gpu_note(fence: Fence) -> str:
+    """One line for `sticky-chat sandbox`: how the card reaches this fence,
+    and that under WSL2 it is an untested way. Empty when it does not."""
+    route = gpu_route(fence)
+    if route == "devices":
+        return (f"GPU access: {len(gpu_devices())} NVIDIA device files and "
+                f"the host's driver libraries are passed in")
+    how = {
+        "toolkit": "through the NVIDIA Container Toolkit (--gpus all)",
+        "cdi": f"through the NVIDIA Container Toolkit's CDI spec "
+               f"(--device {CDI_KIND}=all)",
+        "manual": f"by hand, with no NVIDIA Container Toolkit found: "
+                  f"{WSL_DXG} and {WSL_LIB} are passed in, which may give "
+                  f"nvidia-smi and not CUDA",
+        "dxg": f"{WSL_DXG} is passed in",
+    }.get(route, "")
+    if not how:
+        return ""
+    return (f"GPU access (EXPERIMENTAL on WSL2, untested on real "
+            f"hardware): {how}; {WSL_GPU_ENV}=off turns it off")
 
 
 # --------------------------------------------------------- does it work here

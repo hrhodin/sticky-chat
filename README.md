@@ -862,6 +862,25 @@ agent starts inside ends with the tab's container, which a `grant` or
 `C-g B` restarts - a long training run belongs in a tab you will not be
 moving.
 
+**The GPU on Windows (WSL2): experimental.** Written from Microsoft's,
+NVIDIA's and Docker's documentation and never run on real hardware - there
+was no Windows machine with a card to try it on. Under WSL2 there are no
+`/dev/nvidia*` files; the card is `/dev/dxg` and the driver's libraries are
+under `/usr/lib/wsl`. Where both are there, sticky tries, in order: the
+NVIDIA Container Toolkit if the engine has it (`--gpus all` for Docker
+Desktop or a docker that lists an `nvidia` runtime; `--device
+nvidia.com/gpu=all` for podman when a CDI spec in `/etc/cdi` or
+`/var/run/cdi` names it); otherwise by hand, passing `/dev/dxg`, mounting
+`/usr/lib/wsl` read-only and putting `/usr/lib/wsl/lib` on
+`LD_LIBRARY_PATH` - which by the one public report shows the card in
+`nvidia-smi` and may not be enough for CUDA, so install the toolkit if it
+matters. The `bwrap` fence gets `/dev/dxg` alone. `sticky-chat sandbox` says
+which route a fence took in its "GPU access (EXPERIMENTAL on WSL2 ...)"
+line, and its "tested just now" line starts a container with those very
+arguments. If a route keeps tabs from opening, `STICKY_WSL_GPU=off` in the
+environment sticky is started from passes nothing, and `STICKY_WSL_GPU=manual`
+skips the toolkit.
+
 sticky ships the recipe, not the image: no registry, nothing pulled, and the
 twenty lines that make the thing an agent runs inside are a file you can
 read and change. The account inside has to carry your uid, which an image
