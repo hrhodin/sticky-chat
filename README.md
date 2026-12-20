@@ -772,7 +772,7 @@ which it is: the answer you gave, or that there is none yet.
 
 The first tab that asks a given engine for a container needs an image, and
 building one takes minutes and a base image downloaded — so it asks first,
-and Enter means no. Once per engine: docker and podman keep separate image
+and Enter means yes; `n` opens the tab unfenced. Once per engine: docker and podman keep separate image
 stores, so the tag one of them has is not there for the other. It is built
 from `~/.sticky/sandbox/Dockerfile`, written the first time and never
 rewritten afterwards — add the toolchain your projects need to it and run

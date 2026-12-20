@@ -1579,7 +1579,7 @@ So they are apart now, and the split is the fix:
 
 The second half is `fence_tab`, which asks before a first build: a container
 fence that came off the choice file, on an engine with no image in its store,
-gets one question with Enter meaning no, and `n` opens the tab unfenced with
+gets one question with Enter meaning yes, and `n` opens the tab unfenced with
 the one line that builds the image later. An explicit `--sandbox docker`
 skips the question - naming a container is asking for the image it runs in,
 and a script that passes the flag should not stop on a prompt - and so does a

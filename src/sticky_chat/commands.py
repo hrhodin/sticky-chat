@@ -2487,15 +2487,18 @@ def fence_tab(command: str, project: str, agent: Agent, args,
     # record - and the first tab of an engine has an image to build before it
     # can open: a base image pulled and a few minutes of building, which is
     # the last thing `sticky-chat start` should do without a word. So it is
-    # asked, here, where saying no costs nothing; Enter means no, because the
-    # expensive half should be the half somebody typed. An explicit
+    # asked, here, where saying no costs nothing. Enter means yes: the fence
+    # is the answer on record, so building what it needs is what was asked
+    # for, and `n` is the one that has to be typed. With no terminal to ask
+    # at nothing is built - a script does not get minutes it never saw. An
+    # explicit
     # `--sandbox` is not asked at all - naming a container is asking for the
     # image it runs - and neither is a tab whose image is already built.
     unbuilt = (fence.uses_image and not asked
                and not image_built(image, fence.cli))
     if unbuilt and ask(f"sticky: {fence.name} has no {image} yet. Build it "
                        f"now? (a few minutes, and a base image to "
-                       f"download)", "n/y") != "y":
+                       f"download)", "y/n") != "y":
         print(f"sticky: no {image} for {fence.name} yet, so this tab is not "
               f"fenced - `sticky-chat sandbox --build {fence.name}` builds "
               f"one", file=sys.stderr)

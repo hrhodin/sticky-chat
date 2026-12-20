@@ -332,6 +332,20 @@ class TestNothingIsFencedUntilYouSaySo:
         said = capsys.readouterr().err
         assert "not fenced" in said and "sandbox --build docker" in said
 
+    def test_enter_is_a_yes(self, sticky, monkeypatch):
+        """The fence is the answer on record, so the image it needs is what
+        was asked for: `y` is offered first, and first is what Enter takes."""
+        asked = []
+        done = self.ready(sticky, monkeypatch)
+        monkeypatch.setattr(sticky.commands, "ask",
+                            lambda question, choices:
+                            asked.append(choices) or choices[0])
+        sticky.sandbox.remember("docker")
+        got = sticky.fence_tab("claude", "/p", sticky.CLAUDE, self.args())
+        assert asked == ["y/n"]
+        assert done == ["built"]
+        assert sticky.sandbox.fenced_by(got) == "docker"
+
     def test_no_terminal_to_ask_at_is_a_no(self, sticky, monkeypatch,
                                            capsys):
         """`ask` answers nothing when there is no tty, and nothing is not
