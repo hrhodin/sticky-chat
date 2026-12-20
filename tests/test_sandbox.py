@@ -945,6 +945,58 @@ def test_a_boxed_tab_is_granted_a_folder_without_closing(
 @pytest.mark.integration
 @pytest.mark.skipif(not engine_ready("docker"),
                     reason="needs docker and `sticky-chat sandbox --build`")
+def test_an_agent_asks_from_inside_and_one_key_answers(
+        tmux, server, run_sticky, project, tmp_path_factory):
+    """The whole of the semi-automatic route: the script the fence leaves in
+    the agent's home, the request it writes, the answer `C-g G` gives, and
+    the same pane coming back with the folder in it."""
+    data = str(tmp_path_factory.mktemp("asked").resolve())
+    with open(os.path.join(data, "seen.txt"), "w") as fh:
+        fh.write("from outside\n")
+
+    def shows(keys, *wanted):
+        tmux("send-keys", "-t", pane, "clear; " + keys, "Enter")
+        screen = ""
+        for _ in range(50):
+            screen = tmux("capture-pane", "-p", "-t", pane).replace("\n", "")
+            if any(word in screen for word in wanted):
+                return screen
+            time.sleep(0.3)
+        return screen
+
+    before = boxes()
+    pane = run_sticky("start", project, "--detach", "--agent", "shell",
+                      "--agent-cmd", "bash --norc -i",
+                      "--sandbox", "docker").strip()
+    assert pane
+    try:
+        first = wait_for(lambda: boxes() - before)
+        assert first
+        home = tmux("show-options", "-pqv", "-t", pane, "@sticky_home").strip()
+        said = shows(f"~/bin/sticky-request {data} for the test", "C-g G",
+                     "No such file")
+        assert "C-g G" in said, said
+        waiting = wait_for(lambda: os.listdir(
+            os.path.join(home, ".sticky-requests"))
+            if os.path.isdir(os.path.join(home, ".sticky-requests")) else [])
+        assert len(waiting) == 1
+        request = os.path.join(home, ".sticky-requests", waiting[0])
+
+        run_sticky("grant", "--pane", pane, "--answer", "y",
+                   "--request", request)
+        assert wait_for(lambda: boxes() - before - first), "restarted"
+        assert "from outside" in shows(f"cat {data}/seen.txt",
+                                       "from outside", "No such file")
+        assert not os.path.exists(request), "and it is not asked again"
+    finally:
+        tmux("kill-window", "-t", pane)
+        run_sticky("grant", data, "--revoke", "--project", project,
+                   check=False)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not engine_ready("docker"),
+                    reason="needs docker and `sticky-chat sandbox --build`")
 def test_a_running_tab_moves_into_a_box_and_back(tmux, server, run_sticky,
                                                  project):
     """`C-g B` and `C-g b`. The pane is respawned rather than replaced, which
@@ -1822,9 +1874,11 @@ class TestWhatAProjectHasBeenGranted:
     def test_a_labelled_machine_labels_a_grant_too(self, box, tmp_path,
                                                    monkeypatch):
         monkeypatch.setattr(box, "relabel", lambda: ":z")
-        here = str(tmp_path)
-        assert box.grant_args(box.PODMAN, [(here, False), (here, True)]) == \
-            ["-v", f"{here}:{here}:ro,z", "-v", f"{here}:{here}:z"]
+        ro = os.path.join(os.path.realpath(tmp_path), "ro")
+        rw = os.path.join(os.path.realpath(tmp_path), "rw")
+        os.mkdir(ro), os.mkdir(rw)
+        assert box.grant_args(box.PODMAN, [(ro, False), (rw, True)]) == \
+            ["-v", f"{ro}:{ro}:ro,z", "-v", f"{rw}:{rw}:z"]
 
     def test_every_line_composed_for_the_project_carries_them(
             self, box, sticky, tmp_path, monkeypatch):
@@ -2120,3 +2174,147 @@ class TestTheImageMatchesTheHost:
         """node's image has `node` at 1000 and Ubuntu's has `ubuntu`, and
         1000 is who most people on Linux are."""
         assert 'userdel "$old"' in box.DOCKERFILE
+
+
+class TestAFencedAgentAsksForMore:
+
+    def test_the_home_is_given_the_script_and_the_note(self, box, tmp_path):
+        home = tmp_path / "claude"
+        home.mkdir()
+        (home / ".claude").mkdir()
+        (home / ".claude" / "CLAUDE.md").write_text("my own rule\n")
+        box.equip_home(str(home))
+        box.equip_home(str(home))
+        script = home / "bin" / "sticky-request"
+        assert os.access(script, os.X_OK)
+        note = (home / ".claude" / "CLAUDE.md").read_text()
+        assert note.startswith("my own rule"), "what was there is kept"
+        assert note.count(box.BRIEF_START) == 1, "and the block is not doubled"
+        assert "~/bin/sticky-request" in note
+
+    def test_codex_is_told_in_its_own_file(self, box, tmp_path):
+        home = tmp_path / "codex"
+        home.mkdir()
+        box.equip_home(str(home))
+        assert "sticky-request" in (home / ".codex" / "AGENTS.md").read_text()
+
+    def test_the_script_writes_a_request_a_tab_can_read(self, box, tmp_path):
+        home, project = tmp_path / "claude", tmp_path / "proj"
+        home.mkdir(), (project / "sub").mkdir(parents=True)
+        box.equip_home(str(home))
+        done = subprocess.run(
+            ["sh", str(home / "bin" / "sticky-request"), "--write",
+             "/vol/data", "the", "dataset"],
+            cwd=project / "sub", env={**os.environ, "HOME": str(home)},
+            capture_output=True, text=True)
+        assert done.returncode == 0 and "C-g G" in done.stdout
+        [request] = box.requests_for(str(home), str(project))
+        assert (request["path"], request["write"], request["why"]) == \
+            ("/vol/data", True, "the dataset")
+        assert box.requests_for(str(home), str(tmp_path / "other")) == [], \
+            "a home is shared; a tab answers for its own project"
+        box.settle(request)
+        assert box.requests_for(str(home), str(project)) == []
+
+    def test_a_relative_path_is_not_a_request(self, box, tmp_path):
+        home = tmp_path / "claude"
+        home.mkdir()
+        box.equip_home(str(home))
+        done = subprocess.run(
+            ["sh", str(home / "bin" / "sticky-request"), "data"],
+            env={**os.environ, "HOME": str(home)}, capture_output=True,
+            text=True)
+        assert done.returncode == 2
+        assert box.requests_for(str(home), "/") == []
+
+    def test_the_sidebar_leads_with_the_key(self, sticky):
+        from sticky_chat.sidebar import ask_line
+        assert ask_line([]) == ""
+        assert ask_line([{"path": "/vol/data", "write": False}]) == \
+            "C-g G: allow reading /vol/data?"
+        assert ask_line([{"path": "/a", "write": True},
+                         {"path": "/b", "write": False}]) == \
+            "C-g G: allow writing /a? (+1)"
+
+
+class TestAGrantFollowsALink:
+
+    def test_the_name_and_where_it_leads_both_go_in(self, box, tmp_path,
+                                                    monkeypatch):
+        """A venv granted by the name it is known by records its real path
+        inside itself, so the real path is mounted too."""
+        monkeypatch.setattr(box, "relabel", lambda: "")
+        base = os.path.realpath(tmp_path)
+        real, name = f"{base}/nvme/env", f"{base}/default/env"
+        os.makedirs(real), os.makedirs(f"{base}/default")
+        os.symlink(real, name)
+        assert box.grant_args(box.PODMAN, [(name, False)]) == \
+            ["-v", f"{name}:{name}:ro", "-v", f"{real}:{real}:ro"]
+        assert box.grant_args(box.BWRAP, [(real, True)]) == \
+            ["--bind", real, real], "and a path that is itself goes in once"
+
+    def test_links_inside_are_said_and_not_followed(self, box, tmp_path):
+        base = os.path.realpath(tmp_path)
+        os.makedirs(f"{base}/granted/sub"), os.makedirs(f"{base}/elsewhere")
+        os.symlink(f"{base}/elsewhere", f"{base}/granted/out")
+        os.symlink(f"{base}/granted/sub", f"{base}/granted/in")
+        os.symlink("/usr/bin", f"{base}/granted/system")
+        assert box.links_out(f"{base}/granted") == \
+            [f"out -> {base}/elsewhere"]
+
+
+class TestTheKeyThatAnswers:
+
+    def ask(self, sticky, monkeypatch, home):
+        import argparse
+        cmds, calls = sticky.commands, []
+
+        class FakeTmux:
+            socket = "/tmp/sock"
+
+            def __init__(self, socket):
+                pass
+
+            def pane_exists(self, pane):
+                return True
+
+            def option(self, pane, name):
+                return {"@sticky_home": home, "@sticky_project": "/p",
+                        "@sticky_role": "claude",
+                        "@sticky_agent": "claude"}.get(name, "")
+
+            def ok(self, *words):
+                calls.append(words)
+
+        monkeypatch.setattr(cmds, "Tmux", FakeTmux)
+        cmds.cmd_grant(argparse.Namespace(
+            socket="/tmp/sock", pane="%12", project=None, client="/dev/tty1",
+            path=None, write=False, revoke=False, ask=True, answer=None,
+            request=None, typed=None, quiet=False, store=None))
+        return calls[0]
+
+    def test_with_nothing_asked_it_asks_for_a_path(self, sticky, monkeypatch,
+                                                   tmp_path):
+        words = self.ask(sticky, monkeypatch, str(tmp_path))
+        assert words[0] == "command-prompt" and "-1" not in words
+        assert '--typed "%%%"' in words[-1]
+
+    def test_with_a_request_waiting_it_is_one_key(self, sticky, monkeypatch,
+                                                  tmp_path):
+        folder = tmp_path / ".sticky-requests"
+        folder.mkdir()
+        (folder / "1-1").write_text("/p/sub\nwrite\n/vol/data\nthe runs\n")
+        words = self.ask(sticky, monkeypatch, str(tmp_path))
+        assert "-1" in words
+        said = words[words.index("-p") + 1]
+        assert "write to /vol/data (the runs)" in said
+        assert "r read only" in said
+        assert '--answer "%%%"' in words[-1]
+
+    def test_the_template_never_spells_a_pane_id(self, sticky, monkeypatch,
+                                                 tmp_path):
+        """`%1` in a prompt's template is the first thing typed, and pane 12
+        is `%12`: written out, the answer would land in the middle of the
+        pane's own name."""
+        words = self.ask(sticky, monkeypatch, str(tmp_path))
+        assert "%12" not in words[-1] and "#{pane_id}" in words[-1]

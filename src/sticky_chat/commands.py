@@ -72,6 +72,7 @@ from .sandbox import (
     granted,
     home_of,
     image_built,
+    links_out,
     inner_command,
     make_home,
     one_uid,
@@ -81,7 +82,9 @@ from .sandbox import (
     revoke,
     store_notes,
     remembered,
+    requests_for,
     runs_in_image,
+    settle,
     split_command,
     suggested_fence,
     try_out,
@@ -3126,6 +3129,70 @@ def cmd_grant(args) -> int:
         else:
             print(f"sticky: {message}", file=sys.stderr)
 
+    home = ""
+    if tm and pane:
+        home = (tm.option(pane, "@sticky_home")
+                or home_of(launched_as(tm, pane, agent_of(tm, pane))))
+    asked = requests_for(home, project)
+    # How a prompt's answer comes back here. The pane, the socket and the
+    # client are left for tmux to fill in when it runs the line, as the key
+    # bindings do, and not written out: a prompt's template gives `%1` a
+    # meaning of its own, and a pane id is a percent sign and a number.
+    again = (f"{shell_quote(self_path())} grant --socket '#{{socket_path}}' "
+             f"--pane '#{{pane_id}}' --client '#{{client_name}}'")
+
+    if getattr(args, "ask", False):
+        # The key. With a request waiting it is one keypress to answer it;
+        # with none it asks for a path, as it always did. Both prompts are
+        # tmux's own, on the client the key was pressed at, and both come
+        # back here as a command - `%%%` is what was typed, with anything
+        # the shell would mind escaped.
+        if not tm or not pane:
+            return 1
+        target = ["-t", client] if client else []
+        if asked:
+            first = asked[0]
+            what = "write to" if first["write"] else "read"
+            keys = ("y allow, r read only, n refuse" if first["write"]
+                    else "y allow, n refuse")
+            why = f" ({first['why']})" if first["why"] else ""
+            tm.ok("command-prompt", *target, "-1", "-p",
+                  f"{agent_of(tm, pane).short} asks to {what} "
+                  f"{first['path']}{why}: {keys}",
+                  "run-shell -b " + shell_quote(
+                      f'{again} --answer "%%%" --request '
+                      f"{shell_quote(first['file'])}"))
+        else:
+            tm.ok("command-prompt", *target, "-p",
+                  "let this tab's agent read (path):",
+                  "run-shell -b " + shell_quote(f'{again} --typed "%%%"'))
+        return 0
+
+    answer = (getattr(args, "answer", None) or "").strip().lower()
+    if answer:
+        waiting = [r for r in asked if r["file"] == args.request]
+        if not waiting:
+            say("that request is no longer waiting")
+            return 1
+        request = waiting[0]
+        if answer == "n":
+            settle(request)
+            say(f"refused: {request['path']} stays out of reach")
+            return 0
+        if answer not in ("y", "r"):
+            say("left waiting: y allows, n refuses")
+            return 0
+        settle(request)
+        args.path = request["path"]
+        args.write = request["write"] and answer == "y"
+        args.revoke = False
+    elif getattr(args, "typed", None) is not None:
+        # What was typed at the key's own prompt. Empty is Enter on an empty
+        # line, which is a change of mind and not a request for a listing.
+        if not args.typed.strip():
+            return 0
+        args.path = args.typed
+
     path = (args.path or "").strip()
     if not path:
         held = granted(project)
@@ -3144,9 +3211,21 @@ def cmd_grant(args) -> int:
         if problem:
             say(problem)
             return 1
+        where = os.path.abspath(os.path.expanduser(path))
         done = (f"{project} may now "
-                f"{'read and write' if args.write else 'read'} "
-                f"{os.path.abspath(os.path.expanduser(path))}")
+                f"{'read and write' if args.write else 'read'} {where}")
+        real = os.path.realpath(where)
+        if real != where:
+            done += f" (and {real}, which is where it really is)"
+        out = links_out(where)
+        if out:
+            # Said, not followed: see `links_out`.
+            done += (f"; {len(out)} link{'s' if len(out) > 1 else ''} in it "
+                     f"lead{'' if len(out) > 1 else 's'} elsewhere and "
+                     f"{'are' if len(out) > 1 else 'is'} not included: "
+                     + ", ".join(out[:3]) + (" ..." if len(out) > 3 else ""))
+            if not tm:
+                print("\n".join(f"  not included: {row}" for row in out))
     fence = fenced_by(launched_as(tm, pane, agent_of(tm, pane))) \
         if tm and pane else ""
     if not fence or fence == OFF.name:

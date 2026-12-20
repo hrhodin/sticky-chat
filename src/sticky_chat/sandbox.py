@@ -1359,6 +1359,54 @@ def _keep_grants(held: dict) -> str:
     return ""
 
 
+def with_targets(grants: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+    """The list, with what each name really is added after it.
+
+    A granted path that is a link - or sits under one - is two places: the
+    name that was granted, and the directory the name leads to. An engine
+    mounts the second at the first, which is enough until something inside
+    says where it really lives: a Python environment records its real path,
+    and its own links are absolute ones into it. So the real path goes in
+    too, at its own path, with the same permission. Found with a venv at
+    /media/default/... that was really on /media/internal/nvme/...
+    """
+    seen, rows = set(), []
+    for where, write in grants:
+        for path in (where, os.path.realpath(where)):
+            if path not in seen:
+                seen.add(path)
+                rows.append((path, write))
+    return rows
+
+
+def links_out(where: str, limit: int = 400) -> list[str]:
+    """Links just inside `where` that lead somewhere a grant of it does not
+    reach, as "name -> target". The top level only, and a bounded number of
+    entries: a dataset can hold a million files, and this is asked on a key.
+
+    Reported rather than followed. The path itself is followed because it is
+    what was asked for; a link found inside is somebody else's decision
+    about where things are, and mounting wherever a tree happens to point
+    is how a grant of one folder becomes a grant of a disk.
+    """
+    real, found = os.path.realpath(where), []
+    try:
+        with os.scandir(where) as entries:
+            for n, entry in enumerate(entries):
+                if n >= limit:
+                    break
+                if not entry.is_symlink():
+                    continue
+                target = os.path.realpath(entry.path)
+                if not (under(target, real) or under(target, where)
+                        or any(under(target, root)
+                               for root in (*MUST_BIND, *MAY_BIND))):
+                    found.append(f"{entry.name} -> {target}")
+    except OSError:
+        pass
+    return sorted(found)
+
+
 def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
     """The list, in the words this fence takes: each path at its own path.
 
@@ -1371,7 +1419,7 @@ def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
     """
     words: list[str] = []
     label = relabel().lstrip(":") if fence.cli else ""
-    for where, write in grants:
+    for where, write in with_targets(grants):
         if not os.path.exists(where):
             continue
         if fence is BWRAP:
@@ -1381,6 +1429,151 @@ def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
                            if part)
             words += ["-v", f"{where}:{where}" + (f":{how}" if how else "")]
     return words
+
+
+# -------------------------------------------------------------- requests
+
+
+# How a fenced agent asks for more. It cannot run `sticky-chat grant` - there
+# is no tmux in there and no sticky - but its home is a directory of ours on
+# the host, so a file it writes there is a file the sidebar can read. The
+# agent runs `~/bin/sticky-request PATH`, the sidebar shows what was asked,
+# and `C-g G` is where you say yes or no. Nothing is granted by asking: the
+# request is a note, and the answer is still a key somebody pressed.
+REQUESTS = ".sticky-requests"
+
+REQUEST_SCRIPT = """\
+#!/bin/sh
+# Written by sticky-chat, and rewritten whenever a tab opens: ask the person
+# at the keyboard to let this sandbox reach one more path on the host.
+mode=read
+if [ "$1" = "--write" ]; then mode=write; shift; fi
+case "$1" in
+  /*) ;;
+  *) echo "usage: sticky-request [--write] /absolute/path [why]" >&2; exit 2;;
+esac
+path=$1; shift
+dir="$HOME/%s"
+mkdir -p "$dir" || exit 1
+file="$dir/$(date +%%s)-$$"
+printf '%%s\\n%%s\\n%%s\\n%%s\\n' "$PWD" "$mode" "$path" "$*" > "$file.new" \\
+  && mv "$file.new" "$file" || exit 1
+echo "Asked for $mode access to $path."
+echo "Now stop and tell the user: press C-g G in this tab to answer."
+echo "If they allow it, this tab restarts with the path mounted and the"
+echo "conversation resumes. Anything you started in here is stopped by that."
+""" % REQUESTS
+
+BRIEF_START = "<!-- sticky-chat sandbox: start -->"
+BRIEF_END = "<!-- sticky-chat sandbox: end -->"
+BRIEF = f"""{BRIEF_START}
+# You are in a sandbox
+
+sticky-chat started you inside a sandbox. Only this project and the folders
+the user has granted exist in here. Other paths on the host - network
+drives, other repositories, the user's home - are absent, not broken, and
+processes running outside are not visible.
+
+If the task needs a path that is not here, do not give up and do not ask the
+user to start you somewhere else. Run:
+
+    ~/bin/sticky-request /absolute/path          # to read it
+    ~/bin/sticky-request --write /absolute/path  # to write there too
+
+then stop and tell the user what you asked for and why. They answer with one
+key (C-g G). If they allow it, this tab restarts with the path mounted at the
+same path and the conversation resumes; processes you started in here are
+stopped by that restart, so ask before starting anything long-running.
+{BRIEF_END}
+"""
+
+# Where each agent reads standing instructions from, under its own home.
+BRIEF_FILES = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md"}
+
+
+def equip_home(home: str) -> None:
+    """Put the asking script, and the note that says it exists, in a fenced
+    agent's home.
+
+    The script is ours and is rewritten every time, so a fix to it reaches a
+    home made last month. The note is a marked block in a file that may hold
+    the user's own instructions: the block is replaced, and nothing outside
+    it is touched. Without the note the script is a thing no agent knows to
+    run - what one does on finding a drive missing is report that it cannot
+    do the job from here.
+    """
+    try:
+        os.makedirs(os.path.join(home, "bin"), exist_ok=True)
+        script = os.path.join(home, "bin", "sticky-request")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(REQUEST_SCRIPT)
+        os.chmod(script, 0o755)
+        name = BRIEF_FILES.get(os.path.basename(home.rstrip("/")))
+        if not name:
+            return
+        path = os.path.join(home, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        if BRIEF_START in text and BRIEF_END in text:
+            head, _, rest = text.partition(BRIEF_START)
+            fresh = head + BRIEF.rstrip("\n") + rest.partition(BRIEF_END)[2]
+        else:
+            fresh = (text.rstrip("\n") + "\n\n" if text.strip() else "") + BRIEF
+        if fresh != text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(fresh)
+    except OSError:
+        pass                            # a tab is worth more than a note
+
+
+def requests_for(home: str, project: str) -> list[dict]:
+    """What the agent in `home` has asked for on behalf of `project`, oldest
+    first: {"file", "path", "write", "why"}.
+
+    A home is shared by every fenced tab of one agent, so a request says
+    which directory it was made from and a tab answers for the ones made
+    under its own project. Anything that does not read as a request - a
+    half-written file, a relative path - is passed over, not guessed at.
+    """
+    if not home:
+        return []
+    folder, found = os.path.join(home, REQUESTS), []
+    here = os.path.abspath(project)
+    real = os.path.realpath(here)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    for name in names:
+        if name.endswith(".new"):
+            continue
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                rows = fh.read().split("\n")
+        except OSError:
+            continue
+        if len(rows) < 3 or not rows[2].startswith("/") \
+                or rows[1] not in ("read", "write") \
+                or not (under(rows[0], here)
+                        or under(os.path.realpath(rows[0]), real)):
+            continue
+        found.append({"file": os.path.join(folder, name),
+                      "path": os.path.normpath(rows[2]),
+                      "write": rows[1] == "write",
+                      "why": rows[3].strip() if len(rows) > 3 else ""})
+    return found
+
+
+def settle(request: dict) -> None:
+    """A request that has been answered, either way, is not asked again."""
+    try:
+        os.remove(request["file"])
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------- the gpu
@@ -1677,6 +1870,7 @@ def make_home(command: str) -> None:
             os.makedirs(home, exist_ok=True)
         except OSError:
             pass                        # the engine will say it better
+        equip_home(home)
 
 
 def split_command(command: str) -> tuple[str, str]:

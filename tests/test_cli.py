@@ -247,7 +247,7 @@ class TestGeneratedConfig:
         """Read-only from the key; writable is typed on purpose."""
         keys = [line for line in config if line.startswith("bind G ")]
         assert len(keys) == 1
-        assert "command-prompt" in keys[0] and " grant " in keys[0]
+        assert " grant --ask " in keys[0]
         assert "--write" not in keys[0]
 
     def test_selecting_never_reaches_the_clipboard(self, config):

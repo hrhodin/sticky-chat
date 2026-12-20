@@ -343,11 +343,12 @@ bind B run-shell -b '@BIN@ refence --sandbox default --socket "#{socket_path}" -
 bind b run-shell -b '@BIN@ refence --sandbox off --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 # G for grant: a fenced agent that needs one more folder - the dataset on
 # the shared drive, the checkout next door - gets it without the tab closing.
-# The path goes on the project's list, read-only, and the tab restarts behind
-# the same fence with the conversation resumed. tmux's own prompt, because
-# what is typed here is usually pasted; writable is `sticky-chat grant
-# --write`, typed on purpose.
-bind G command-prompt -p "let this tab's agent read (path):" 'run-shell -b "@BIN@ grant --socket \"#{socket_path}\" --pane \"#{pane_id}\" --client \"#{client_name}\" -- \"%%\""'
+# If the agent has asked for one (`~/bin/sticky-request` inside the fence,
+# shown at the foot of the sidebar) this answers it with one key; otherwise
+# it asks for a path, read-only. Either way the path goes on the project's
+# list and the tab restarts behind the same fence with the conversation
+# resumed. Writable without being asked is `sticky-chat grant --write`.
+bind G run-shell -b '@BIN@ grant --ask --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 # `pane-activity`, which is how the sidebar hears that Claude has printed, is
 # set by `install_hooks` rather than written here: it exists only in tmux
 # after 3.7c, and an unknown hook name makes the whole file fail to source.

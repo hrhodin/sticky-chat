@@ -11,6 +11,7 @@ import sys
 import time
 
 from .agents import CLAUDE, Agent, discover_session, limit_notice
+from .sandbox import requests_for
 from .placement import VIEW_FORMAT, pane_view, parse_view, resolve
 from .store import (
     agent_of,
@@ -138,7 +139,9 @@ AUTO_WORKED = 1.0
 # What the agents draw their input box between: a rule above and a rule
 # below, Claude and Codex alike.
 RULE_CHARS = frozenset("\u2500\u2501\u2550\u256d\u256e\u2570\u256f")
-SEND_TRIES = 2              # how often a swallowed Enter is pressed again
+SEND_TRIES = 2               # how often a swallowed Enter is pressed again
+# How often a fenced tab looks for a request its agent has left.
+ASK_EVERY = 2.0
 
 
 def input_box(lines: list[str]) -> list[str]:
@@ -492,6 +495,23 @@ def how_long(seconds: float) -> str:
     return f"in {hours}h" if not minutes else f"in {hours}h {minutes}m"
 
 
+def ask_line(waiting: list[dict]) -> str:
+    """The prominent row for a fenced agent that has asked for a path.
+
+    It takes the row a clock or an arm would have, and comes first, because
+    it is the one of the three that is waiting on you: the agent has stopped
+    and said so, and nothing else in this tab will move until it is
+    answered. The key leads, since the row is as wide as the sidebar and the
+    path is what can afford to be cut short.
+    """
+    if not waiting:
+        return ""
+    first = waiting[0]
+    more = f" (+{len(waiting) - 1})" if len(waiting) > 1 else ""
+    return (f"C-g G: allow {'writing' if first['write'] else 'reading'} "
+            f"{first['path']}?{more}")
+
+
 def auto_line(auto: int) -> str:
     """The prominent half of an arm: that this tab will not stop.
 
@@ -730,7 +750,7 @@ def build_frame(placed: list[dict], width: int, height: int,
                 top: int = 0, hint: str | None = None,
                 cursor: str | None = None, due: float = 0.0,
                 saying: str = "", struck: bool = False,
-                auto: int = 0) -> list[str]:
+                auto: int = 0, asking: str = "") -> list[str]:
     """One rendered line per sidebar row, aligned with the Claude pane.
 
     A note keeps the row its text is on, so the aligned part is drawn in
@@ -743,7 +763,8 @@ def build_frame(placed: list[dict], width: int, height: int,
                   and not p["note"].get("deleted"))
     # A clock first where there is one: it has a time in it, and the arm it
     # would hide is still on the footer.
-    coming = due_line(due, saying, pending, struck) or auto_line(auto)
+    coming = (asking or due_line(due, saying, pending, struck)
+              or auto_line(auto))
     body_h = max(1, height - (2 if hint else 1) - (1 if coming else 0))
     text_w = width - 2
     top = max(0, min(top, body_h - 1))
@@ -965,6 +986,7 @@ def cmd_sidebar(args) -> int:
     # date, rather than closing tabs to get a stripe in the status line.
     tm.ok("set-option", "-w", "-t", pane, "@sticky_mark", agent.mark)
     touched = 0.0
+    asking, asked_of, asked_at = "", "", 0.0    # see `ask_line`
     spare_checked = time.monotonic()     # see `spare_sidebar`
 
     # Which conversation the agent chose for itself, where choosing it was
@@ -1197,6 +1219,21 @@ def cmd_sidebar(args) -> int:
             # no tab in front, and every one stays drawn for whoever comes.
             away = looking.strip() != "1" and attached.strip() not in ("", "0")
 
+            # Has the agent asked for a path? A fenced one cannot run
+            # `grant`, so it leaves a file in its home and this is where the
+            # file is found. Every couple of seconds and not every pass: it
+            # is a directory listing, and the home behind it is a tmux call.
+            # Said once on the message line as well, because a tab in the
+            # background has no sidebar anybody is looking at.
+            if time.monotonic() - asked_at >= ASK_EVERY:
+                asked_at = time.monotonic()
+                home = agent_home()
+                asking = ask_line(requests_for(home, project)) if home else ""
+                if asking and asking != asked_of:
+                    tm.ok("display-message",
+                          f"sticky: {agent.short} asks - {asking}")
+                asked_of = asking
+
             # How much Claude has printed since you scrolled back. The view
             # holds still while you read, and tmux's scroll position does not
             # move as lines arrive, so this is the only thing that knows.
@@ -1352,7 +1389,7 @@ def cmd_sidebar(args) -> int:
                 # The clock goes on the help screen too. It is the one thing
                 # in here that acts while nobody is looking, so reading the
                 # keys should not be a way to stop hearing about it.
-                coming = due_line(showing, saying, sum(
+                coming = asking or due_line(showing, saying, sum(
                     1 for p in placed if p["note"]["status"] == "pending"
                     and not p["note"].get("deleted")), struck) \
                     or auto_line(auto)
@@ -1381,7 +1418,7 @@ def cmd_sidebar(args) -> int:
                     hits.clear()
                     frame = build_frame(placed, width, height, scroll, hits,
                                         top, hint, cursor, showing, saying,
-                                        struck, auto)
+                                        struck, auto, asking)
                     shown = [h["id"] for h in hits]
                     if cursor is None or cursor in shown or not shown:
                         break

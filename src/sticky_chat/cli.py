@@ -351,6 +351,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="writable; read-only unless you say so")
     p.add_argument("--revoke", action="store_true",
                    help="take it back off the list")
+    p.add_argument("--ask", action="store_true",
+                   help="answer what the agent has asked for, or ask for a "
+                        "path; what C-g G runs")
+    p.add_argument("--answer", help=argparse.SUPPRESS)
+    p.add_argument("--request", help=argparse.SUPPRESS)
+    p.add_argument("--typed", help=argparse.SUPPRESS)
     p.add_argument("--client")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_grant)

@@ -1522,6 +1522,19 @@ behind (`--again`), which is what respawns the pane and resumes the
 conversation. Checked live against docker: absent, granted, readable and not
 writable, revoked, absent.
 
+**Requests.** `equip_home` (from `make_home`) writes `bin/sticky-request`
+and a marked block in the agent's instructions file into the fenced home.
+The script drops `cwd / mode / path / why` in `<home>/.sticky-requests/`;
+`requests_for(home, project)` reads the ones made under a project; the
+sidebar asks every `ASK_EVERY` seconds and `ask_line` takes the row a clock
+would have. `grant --ask` (the key) puts up tmux's `command-prompt -1` when
+one is waiting, `--answer`/`--request` is what comes back, and from there it
+is an ordinary grant. The template leaves `#{pane_id}` for tmux to fill in,
+because `%1` in a prompt template is the first answer. Live against docker:
+asked from inside, answered, mounted. The prompt itself has only been parsed
+by tmux, not pressed. `with_targets` adds a grant's realpath; `links_out`
+reports links one level in.
+
 **Whether a fence works.** `try_out` runs a tab's own line with `-it` made
 `-i` around a scratch project and wants a file back owned by you;
 `sticky-chat sandbox` runs it for every fence that is installed, answering
