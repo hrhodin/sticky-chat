@@ -3210,50 +3210,49 @@ def cmd_sandbox(args) -> int:
             # three lines to read past. The line after it, where there is
             # one, is still the reason: which setting said no, and whose it
             # is to change.
+            # `unavailable (why)`, in one sentence: the word first, because
+            # it is the answer, and the reason in brackets after it. A
+            # program's own prefix comes off - "bwrap: " under a row already
+            # named bwrap - and where the setting behind it can be read, that
+            # goes in the same brackets.
             width = max(40, terminal_width() - 12)
-            rows = wrap(why, width, 3) or [why]
+            reason = why.removeprefix(f"{fence.needs}: ")
+            hint = what_to_do(fence, why)
+            said = f"unavailable ({reason}{'; ' + hint if hint else ''})"
+            rows = wrap(said, width, 3) or [said]
             print(f"{DIM}  {fence.name:<8} {rows[0]}{RESET}")
-            for more in [*rows[1:], *wrap(what_to_do(fence, why), width, 3)]:
+            for more in rows[1:]:
                 print(f"{DIM}  {'':<8} {more}{RESET}")
             continue
-        state = "ready"
-        if fence.cli and not why:
-            # Asked of this engine and not of the machine: the answer is
-            # about a store only this fence can see into. A fence that
-            # cannot run is not asked at all, because an engine that is
-            # down answers an `image ls` with a timeout rather than a no.
-            state += (f", {image} built" if image_built(image, fence.cli)
-                      else f", {image} not built yet")
-            if fence.keep_id and one_uid(fence.cli):
-                state += ", one uid: the agent is root in there, and you out here"
+        if fence is OFF:
+            print(f"  {fence.name:<8} {fence.blurb}")
+            continue
+        width = max(40, terminal_width() - 12)
+        state = "ready" if fence.tested else "ready, but never tested"
+        built = not fence.uses_image or image_built(image, fence.cli)
+        if fence.uses_image:
+            # Asked of this engine and not of the machine: each keeps its
+            # own store, so one's answer says nothing about the other's.
+            state += ", image built" if built else (
+                f", image not built yet: sticky-chat sandbox --build "
+                f"{fence.name}")
+        print(f"  {fence.name:<8} {fence.blurb}")
+        print(f"  {'':<8} {state}")
         # Then the only check that counts: start it, once, around a
         # throwaway project, and see a file come back owned by you. Only a
-        # fence that could open a tab right now - one that is installed,
-        # answering and has its image - because anything less has already
-        # said why not on the line above.
-        tried = None
-        if fence.needs and not why and (
-                not fence.uses_image or image_built(image, fence.cli)):
+        # fence that could open a tab right now.
+        if built:
             tried = try_out(fence, CLAUDE, image)
-        # "ready" of a fence nobody has run would be the wrong half of the
-        # truth: this machine can start it, and nobody has watched it work.
-        label = fence.label if fence.tested else f"{fence.label}, untested"
-        print(f"  {fence.name:<8} {fence.blurb}")
-        print(f"  {'':<8} {DIM}{label}{RESET}, {state}")
-        width = max(40, terminal_width() - 12)
-        if tried is not None:
-            for line in wrap("tried just now: it starts, and what it writes "
-                             "into a project comes back yours" if not tried
-                             else f"tried just now, and it does not hold a "
-                                  f"tab: {tried}", width, 3):
+            for line in wrap("tested just now: works" if not tried else
+                             f"tested just now: failed: {tried}", width, 3):
                 print(f"  {'':<8} {line}")
-        for note in store_notes(fence):
+        notes = store_notes(fence)
+        if fence.keep_id and one_uid(fence.cli):
+            notes.insert(0, "the agent runs as root inside, which is you "
+                            "outside (this account has one uid)")
+        for note in [*notes, fence.costs]:
             for line in wrap(note, width, 3) if note else []:
-                print(f"  {'':<8} {line}")
-        # The half the prompt has no room for: what keeping this fence
-        # working asks of you.
-        for line in wrap(fence.costs, max(40, terminal_width() - 12), 3):
-            print(f"  {'':<8} {DIM}{line}{RESET}")
+                print(f"  {'':<8} {DIM}{line}{RESET}")
     for note in FENCE_NOTES:
         for n, line in enumerate(wrap(note, max(40, terminal_width() - 6), 3)):
             print(f"  {DIM}{' ' if n else chr(0x2022)} {line}{RESET}")

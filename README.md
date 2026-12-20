@@ -975,7 +975,7 @@ has one uid to give a container, yours, and there it is the container's root:
 sticky notices, drops both flags and runs the agent as that root with
 `IS_SANDBOX=1`, which is what Claude Code asks before it skips permission
 prompts as root. What the agent writes is still yours outside, and
-`sticky-chat sandbox` says "one uid" on podman's line when this is the case.
+`sticky-chat sandbox` says so under podman when this is the case.
 An image built before this needs its Dockerfile's last `chown` allowed to
 fail — delete `~/.sticky/sandbox/Dockerfile` and it is rewritten. On
 macOS podman needs its virtual machine up (`podman machine init`, `podman

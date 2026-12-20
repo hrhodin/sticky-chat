@@ -1948,6 +1948,7 @@ class TestEachFenceDescribesItself:
         out = capsys.readouterr().out
         rows = [line for line in out.splitlines() if "not installed" in line]
         assert len(rows) == 3
+        assert "docker   unavailable (docker is not installed)" in rows[0]
         for row in rows:
             assert row.startswith(cmds.DIM) and row.endswith(cmds.RESET)
         for fence in (cmds.FENCES[1], cmds.FENCES[2], cmds.BWRAP):

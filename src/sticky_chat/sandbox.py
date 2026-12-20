@@ -312,16 +312,16 @@ class Fence:
 OFF = Fence(
     name="off",
     label="no fence",
-    blurb="every file you own, and nothing in the way",
-    costs="nothing to set up, and nothing in the way of an accident either",
+    blurb="no protection: the agent can reach every file you can",
 )
 
 DOCKER = Fence(
     name="docker",
     label="container",
-    blurb="this project only; the toolchain is the image's",
-    costs="an image to build, and what your project builds with added to it; "
-          "one sign-in inside, because your login is not readable from in there",
+    blurb="a container: the agent sees only this project",
+    costs="needs an image, built once (a few minutes); the tools your "
+          "project needs go in the Dockerfile; you sign in to the agent "
+          "once inside",
     needs="docker",
     cli="docker",
     down="the docker daemon is not running",
@@ -335,15 +335,15 @@ PODMAN = Fence(
     # Said whole, and not as "the same as docker": on a machine with no
     # docker the row above this one is a grey line, and a description that
     # leans on it describes nothing. What the two share is a note at the end.
-    blurb="this project only; the toolchain is the image's (like docker, "
-          "with no daemon and no docker group)",
-    costs="an image to build, and what your project builds with added to it; "
-          "one sign-in inside, because your login is not readable from in "
-          "there (its own image store: one docker built is not here)",
+    blurb="a container: the agent sees only this project (like docker, "
+          "but needs no daemon)",
+    costs="needs an image, built once (a few minutes); the tools your "
+          "project needs go in the Dockerfile; you sign in to the agent "
+          "once inside (docker's image does not count: podman builds its "
+          "own)",
     needs="podman",
     cli="podman",
-    down="podman is not answering - on macOS or Windows its virtual machine "
-         "has to be up: podman machine start",
+    down="podman is not running (on macOS or Windows: podman machine start)",
     keep_id=True,
     follows=1,                  # the image, as docker's
     uses_image=True,
@@ -357,8 +357,9 @@ PODMAN = Fence(
 BWRAP = Fence(
     name="bwrap",
     label="Linux namespaces",
-    blurb="this project plus your own toolchain, not your home",
-    costs="nothing to build - it runs the programs you have; Linux only",
+    blurb="the agent sees this project and the system's installed tools, "
+          "not your home",
+    costs="nothing to build; Linux only",
     needs="bwrap",
     follows=0,                  # nothing: `--` and the marker end the line
     tested=False,
@@ -380,14 +381,10 @@ FENCES = (OFF, DOCKER, PODMAN, BWRAP)
 # of the answer the row has no room for and the half somebody choosing a
 # container at a prompt has no other way of learning before it starts.
 FENCE_NOTES = (
-    "none of them fence the network: what reaches the API reaches the rest",
-    "a fence holds this project and nothing else - a mounted drive, a "
-    "sibling repo, /Volumes: let one in with `sticky-chat grant PATH` "
-    "(read-only; --write to change that), remembered for the project",
-    "a container's toolchain is the image's, so what your project builds "
-    "with goes in the Dockerfile",
-    "the first container tab on this machine builds that image: a few "
-    "minutes and a base image downloaded, once per engine",
+    "no fence limits the network: the agent can send out anything it can "
+    "read",
+    "to let the agent reach another folder: sticky-chat grant PATH (add "
+    "--write to allow writing)",
 )
 
 
@@ -422,7 +419,7 @@ def unavailable(fence: Fence) -> str:
         # unshare has no bwrap to install either: "bwrap is not installed"
         # would send somebody looking for a package that does not exist,
         # and on a Mac that is a brew search and ten minutes.
-        return "bwrap fences with Linux namespaces, and this is not Linux"
+        return "bwrap works only on Linux"
     if fence is BWRAP and not shutil.which(fence.needs):
         # Said with the package name, because the program is `bwrap` and the
         # package is `bubblewrap` everywhere - which is the kind of
@@ -1376,20 +1373,19 @@ def what_to_do(fence: Fence, why: str) -> str:
             or "not installed" in why:
         return ""
     if setting_of("/proc/sys/user/max_user_namespaces") == "0":
-        return ("user namespaces are switched off on this machine "
-                "(user.max_user_namespaces = 0): an administrator's to "
-                "change, not yours")
+        return ("blocked by this machine's settings "
+                "(user.max_user_namespaces = 0); only an administrator can "
+                "change that")
     if setting_of("/proc/sys/kernel/unprivileged_userns_clone") == "0":
-        return ("this kernel keeps user namespaces for root "
-                "(kernel.unprivileged_userns_clone = 0): an administrator's "
-                "to change, not yours")
+        return ("blocked by this machine's settings "
+                "(kernel.unprivileged_userns_clone = 0); only an "
+                "administrator can change that")
     if setting_of(
             "/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1":
-        return ("AppArmor lets only programs with a profile make a user "
-                "namespace here (kernel.apparmor_restrict_unprivileged_userns "
-                "= 1), and bwrap has none: an administrator can give it one - "
-                "Ubuntu ships `bwrap-userns-restrict` in apparmor-profiles - "
-                "and nothing in your own account can")
+        return ("blocked by this machine's AppArmor settings "
+                "(kernel.apparmor_restrict_unprivileged_userns = 1); only an "
+                "administrator can allow it, with the bwrap-userns-restrict "
+                "profile from apparmor-profiles")
     return ""
 
 
