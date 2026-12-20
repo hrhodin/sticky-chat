@@ -103,6 +103,7 @@ import pwd
 import os
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -1909,13 +1910,23 @@ def net_file() -> str:
     return os.path.join(sandbox_dir(), "net")
 
 
-def net_on() -> bool:
-    """Whether new fenced tabs get a fenced network. Off until asked for."""
+def net_setting() -> str:
+    """What was said about fencing the network: "on", "off", or "" if
+    nothing was."""
     try:
         with open(net_file(), encoding="utf-8") as fh:
-            return fh.read().strip() == "on"
+            said = fh.read().strip()
     except OSError:
-        return False
+        return ""
+    return said if said in ("on", "off") else ""
+
+
+def net_on() -> bool:
+    """Whether new container tabs get a fenced network: yes, until told
+    otherwise. A fence that holds files and lets everything read from them
+    be sent anywhere is half a fence, and the half that is missing should
+    not be the default."""
+    return net_setting() != "off"
 
 
 def set_net(on: bool) -> None:
@@ -2061,12 +2072,15 @@ def ensure_gate(command: str, wait: float = 5.0) -> str:
             os.rmdir(sock)              # what an engine left for a socket
         package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(net_dir(), key + ".log"), "ab") as log:
-            subprocess.Popen(
+            gate = subprocess.Popen(
                 [sys.executable, "-m", "sticky_chat.netgate", sock, allow,
                  denied],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 start_new_session=True, cwd="/",
                 env={**os.environ, "PYTHONPATH": package})
+        with open(os.path.join(net_dir(), key + ".pid"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{gate.pid}\n")
     except OSError as exc:
         return f"the network gate could not be started: {exc}"
     until = time.monotonic() + wait
@@ -2076,6 +2090,31 @@ def ensure_gate(command: str, wait: float = 5.0) -> str:
         time.sleep(0.1)
     return ("the network gate did not come up; see "
             + os.path.join(net_dir(), key + ".log"))
+
+
+def stop_gates() -> int:
+    """Stop every gate this state directory started. How many were told.
+
+    For `sticky-chat quit`: with no tab left there is nobody to let
+    through, and a gate is started again by the next tab that needs one.
+    Only a process that is still a gate is signalled - a number in a file
+    outlives the process it named.
+    """
+    told = 0
+    for path in glob.glob(os.path.join(net_dir(), "*.pid")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            what = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                                  capture_output=True, text=True,
+                                  timeout=5).stdout
+            if "sticky_chat.netgate" in what:
+                os.kill(pid, signal.SIGTERM)
+                told += 1
+            os.remove(path)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return told
 
 
 def net_target(mode: str, text: str):

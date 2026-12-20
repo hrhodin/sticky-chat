@@ -180,8 +180,8 @@ set -g window-status-current-style "bold"
 # A tab waiting for a limit to reset shows a clock instead of its agent's
 # mark: while that is what it is doing, it is the more useful of the two
 # things one character can say.
-set -g window-status-format "#I:#{?@sticky_waiting,⧗,#{?@sticky_mark,#{?@sticky_done,#[reverse]#{@sticky_mark}#[noreverse],#{@sticky_mark}},}}#W#F"
-set -g window-status-current-format "#I:#{?@sticky_waiting,⧗,#{?@sticky_mark,#{?@sticky_done,#[reverse]#{@sticky_mark}#[noreverse],#{@sticky_mark}},}}#W#F"
+set -g window-status-format "#I#{?@sticky_fenced,🔒,}:#{?@sticky_waiting,⧗,#{?@sticky_mark,#{?@sticky_done,#[reverse]#{@sticky_mark}#[noreverse],#{@sticky_mark}},}}#W#F"
+set -g window-status-current-format "#I#{?@sticky_fenced,🔒,}:#{?@sticky_waiting,⧗,#{?@sticky_mark,#{?@sticky_done,#[reverse]#{@sticky_mark}#[noreverse],#{@sticky_mark}},}}#W#F"
 
 # Scrolling back puts the pane in copy mode, and copy mode is the one
 # place tmux will paint over a pane's own output: it styles the matches of

@@ -44,6 +44,10 @@ def state_home(tmp_path, monkeypatch):
     import sticky_chat.sandbox as box
 
     monkeypatch.setattr(box, "STATE_HOME", str(tmp_path / "state"))
+    # The network fence is on by default; here it is off unless a test
+    # about it says on, so a line under test is the line it always was.
+    os.makedirs(tmp_path / "state" / "sandbox", exist_ok=True)
+    (tmp_path / "state" / "sandbox" / "net").write_text("off\n")
 
 
 @pytest.fixture
@@ -2797,10 +2801,25 @@ class TestTheNetworkIsFencedToo:
     """Opt-in: no network in the container, one socket to a gate on the
     host, and a list the same screen changes."""
 
-    def test_it_is_off_until_asked_for(self, box, sticky, tmp_path):
+    def test_it_is_on_until_told_otherwise(self, box, sticky, tmp_path):
+        os.remove(box.net_file())
+        assert box.net_on() is True and box.net_setting() == ""
+        box.set_net(False)
         assert box.net_on() is False
         line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
         assert "--network" not in line and box.net_of(line) == ""
+
+    def test_quitting_stops_the_gates(self, box, sticky, tmp_path):
+        box.set_net(True)
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        sock = box.net_files(box.net_of(line))[2]
+        assert box.ensure_gate(line) == ""
+        assert box.stop_gates() == 1
+        for _ in range(50):
+            if not box.gate_alive(sock):
+                break
+            time.sleep(0.1)
+        assert not box.gate_alive(sock)
 
     def test_a_fenced_line_has_no_network_and_one_way_out(self, box, sticky,
                                                           tmp_path):
@@ -2900,3 +2919,29 @@ class TestTheNetworkIsFencedToo:
                 time.sleep(0.1)
             if os.path.exists(sock):
                 os.remove(sock)
+
+
+class TestAFencedTabWearsALock:
+
+    def test_the_tab_list_shows_it_after_the_number(self, sticky):
+        from sticky_chat import config
+        text = open(config.__file__, encoding="utf-8").read()
+        assert text.count("#I#{?@sticky_fenced,\U0001f512,}:") == 2
+
+    def test_the_window_is_told_when_its_agent_is_fenced(self, sticky, box,
+                                                         tmp_path):
+        said = []
+
+        class Tm:
+            def set_option(self, pane, name, value):
+                said.append((name, value))
+
+            def ok(self, *words):
+                said.append(words[-2:])
+
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        sticky.commands.mark_fenced(Tm(), "%1", line)
+        sticky.commands.mark_fenced(Tm(), "%1", "claude")
+        assert said == [("@sticky_home", box.agent_home("claude")),
+                        ("@sticky_fenced", "1"), ("@sticky_home", ""),
+                        ("@sticky_fenced", "")]

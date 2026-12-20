@@ -86,6 +86,10 @@ def tmux(tmux_available):
 def sticky_home(tmp_path_factory):
     """Where notes and the generated config live for the whole run."""
     home = tmp_path_factory.mktemp("sticky-home")
+    # The network fence is on by default and starts a gate process for
+    # every project; the suite says off, and the tests about it say on.
+    (home / "sandbox").mkdir()
+    (home / "sandbox" / "net").write_text("off\n")
     return home
 
 

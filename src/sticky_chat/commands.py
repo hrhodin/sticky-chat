@@ -88,6 +88,8 @@ from .sandbox import (
     apply_net,
     net_of,
     net_on,
+    net_setting,
+    stop_gates,
     set_net,
     store_on_network,
     store_target,
@@ -978,7 +980,7 @@ def cmd_fork(args) -> int:
     tm.set_option(left, "@sticky_agent_cmd",
                   with_words(base, [agent.session_flag, session], agent)
                   if session else base)
-    tm.set_option(left, "@sticky_home", home_of(base))
+    mark_fenced(tm, left, base)
     tm.set_option(left, "@sticky_session", key)
     tm.set_option(left, "@sticky_agent", agent.name)
     # On the window, not the pane: the status line resolves a format
@@ -1302,7 +1304,7 @@ def open_tab(tm: Tmux, record: dict, command: str, client: str | None) -> str:
     install_hooks(tm)                   # this may be a server we just started
     width = int(record.get("width") or DEFAULT_SIDEBAR_WIDTH)
     tm.set_option(left, "@sticky_agent_cmd", command)
-    tm.set_option(left, "@sticky_home", home_of(command))
+    mark_fenced(tm, left, command)
     tm.set_option(left, "@sticky_session", record.get("session", ""))
     tm.set_option(left, "@sticky_agent", agent.name)      # before the sidebar
     # On the window, not the pane: the status line resolves a format
@@ -1374,6 +1376,7 @@ def cmd_quit(args) -> int:
     """
     tm = Tmux(args.socket)
     if not tm.server_running():
+        stop_gates()
         if not args.quiet:
             print("sticky: nothing running")
         return 0
@@ -1418,6 +1421,7 @@ def cmd_quit(args) -> int:
             record_window(session, touch=was_open, open_at_quit=was_open)
 
     tm.ok("kill-server")
+    stop_gates()
     if not args.quiet:
         print(f"sticky: closed {len(open_now)} tab(s). "
               f"Bring them back with: sticky-chat resume")
@@ -2539,11 +2543,24 @@ def fence_tab(command: str, project: str, agent: Agent, args,
         if net_on() and not runs_in_image(image, "python3", cli=fence.cli):
             # The forwarder that stands in for a network is a Python
             # script, and without it a tab with no network has no agent.
-            die(f"the network is fenced (`sandbox --net on`) and {image} "
-                f"has no python3 for the forwarder: `sticky-chat sandbox "
-                f"--build {fence.name}` rebuilds it, or `sticky-chat "
-                f"sandbox --net off`")
+            die(f"the network of a container tab is fenced, and {image} "
+                f"has no python3 for the forwarder that takes its place: "
+                f"`sticky-chat sandbox --build {fence.name}` rebuilds it "
+                f"(delete ~/.sticky/sandbox/Dockerfile first if it is an "
+                f"old one), or `sticky-chat sandbox --net off` leaves the "
+                f"network open")
     return refence(command, fence, project, agent, image, extra)
+
+
+def mark_fenced(tm: Tmux, pane: str, command: str) -> None:
+    """Write down on a tab whether its agent is fenced: the home the agent
+    has, on the pane, for everything that reads its files; and a flag on
+    the window, which is what the tab list at the bottom can see, so a
+    fenced tab wears a lock beside its number."""
+    home = home_of(command)
+    tm.set_option(pane, "@sticky_home", home)
+    tm.ok("set-option", "-w", "-t", pane, "@sticky_fenced",
+          "1" if home else "")
 
 
 def offer_store_fix(fence, asked: bool = False) -> str:
@@ -2874,7 +2891,7 @@ def cmd_refence(args) -> int:
     # The sidebar reads this every time it goes looking for what the agent
     # wrote down, rather than once at the start, so a tab that moves is read
     # in its new home from the next pass on.
-    tm.set_option(pane, "@sticky_home", home_of(fresh))
+    mark_fenced(tm, pane, fresh)
     mark_launch(tm, pane, agent, launched, known)
     if session:
         # The id goes into the record as well where the command line was the
@@ -3770,7 +3787,8 @@ def cmd_sandbox(args) -> int:
         print("sticky: new container tabs have no network except through "
               "the gate: the agent's own service and what you approve "
               "(C-g G)" if args.net == "on" else
-              "sticky: new tabs have an open network")
+              "sticky: new tabs have an open network; anything the agent "
+              "can read it can send anywhere")
         return 0
     if getattr(args, "fix", False):
         fence = engine_named("")
@@ -4048,7 +4066,7 @@ def cmd_start(args) -> int:
     # where it is your own home and everybody knows; a directory of ours
     # when the agent is in a container, so the sidebar can read the
     # transcript without knowing that there is one.
-    tm.set_option(left, "@sticky_home", home_of(command))
+    mark_fenced(tm, left, command)
     tm.set_option(left, "@sticky_session", session or unknown)
     tm.set_option(left, "@sticky_agent", agent.name)      # before the sidebar
     # On the window, not the pane: the status line resolves a format

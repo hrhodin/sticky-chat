@@ -1016,10 +1016,10 @@ them and the host writes nothing into a directory the agent arranges.
 
 ### Fencing the network
 
-A fence holds files; what an agent can read it can still send anywhere.
-`sticky-chat sandbox --net on` fences the network of container tabs opened
-from then on (`--net off` undoes it; tabs already open keep what they
-have):
+A fence holds files; what an agent can read it can still send anywhere. So
+the network of a container tab is fenced as well, by default
+(`sticky-chat sandbox --net off` leaves it open, `--net on` fences it
+again; tabs already open keep what they have):
 
 - the container is started with **no network at all**. One socket in it
   leads to a small proxy sticky runs on the host, which lets through only
