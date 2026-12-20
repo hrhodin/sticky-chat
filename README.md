@@ -828,13 +828,31 @@ A failed build leaves the base image it pulled in that engine's store and
 nothing else; `podman image prune` or `docker image prune` clears what it got
 through, and the next build picks up from what is left.
 
-**What is in the image.** Debian 12 with Node 22 (`node:22-bookworm-slim`),
-`git`, `ripgrep`, `curl`, `less` and `procps`, the agent installed from npm,
+**What is in the image.** Node 22, `git`, `ripgrep`, `curl`, `less`,
+`procps` and `python3`, the agent installed from npm,
 and a user account with your own uid and gid so that what it writes into the
 project belongs to you and an agent that refuses to skip permission prompts
 as root will start. About 1 GB on disk. What is *not* in it is your
 project's toolchain: a Python or a Rust project wants its compiler added to
 the Dockerfile.
+
+On an Ubuntu or Debian host the image is built on the host's own release
+(`ubuntu:24.04` on an Ubuntu 24.04), and on anything else on Debian 12. That
+is so programs built on the host run inside: a Python environment on a shared
+drive is a link to the host's `python3`, and on an older C library it stops
+at `GLIBC_2.38 not found`. Grant the environment's folder and it runs. An
+image built before this is still the old base: delete
+`~/.sticky/sandbox/Dockerfile` and run `sticky-chat sandbox --build`.
+
+**The GPU.** On a Linux machine with an NVIDIA card a fenced tab can use it:
+sticky passes the `/dev/nvidia*` device files and mounts the host driver's
+libraries and `nvidia-smi` read-only. No NVIDIA container toolkit and no
+administrator is needed, and `sticky-chat sandbox` says when it is done.
+What the container still cannot see is other processes: `nvidia-smi` inside
+shows the card's load and memory with an empty process list. And what an
+agent starts inside ends with the tab's container, which a `grant` or
+`C-g B` restarts - a long training run belongs in a tab you will not be
+moving.
 
 sticky ships the recipe, not the image: no registry, nothing pulled, and the
 twenty lines that make the thing an agent runs inside are a file you can

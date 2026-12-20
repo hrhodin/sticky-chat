@@ -96,10 +96,12 @@ engine the tab will actually use.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -200,7 +202,19 @@ DOCKERFILE = """\
 # What a tab mounts into it: the project at its own absolute path, and
 # ~/.sticky/sandbox/<agent> as /home/agent. Nothing else of the host is
 # visible from in here.
-FROM node:22-bookworm-slim
+
+# What the image is built on. Node's own image unless sticky-chat says
+# otherwise, and on an Ubuntu or Debian host it does: it names the host's own
+# release, so that programs built out there - a Python environment on a
+# shared drive, most of all - find the C library they were built against in
+# here. A host venv is a symlink to the host's /usr/bin/python3, and that
+# python on an older libc is "GLIBC_2.38 not found".
+ARG BASE=node:22-bookworm-slim
+FROM node:22-bookworm-slim AS node
+FROM ${BASE}
+# Node and npm, from the image that has them, onto whatever BASE is. A no-op
+# when BASE is that image.
+COPY --from=node /usr/local/ /usr/local/
 
 # apt fetches as the unprivileged `_apt` user, and in a rootless container
 # whose uid map holds a single id that cannot be done: "setgroups 65534
@@ -211,8 +225,11 @@ FROM node:22-bookworm-slim
 # can read there is nothing for the separation to protect.
 RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/00no-sandbox
 
-RUN apt-get update && apt-get install -y --no-install-recommends \\
-        ca-certificates curl git less procps ripgrep \\
+# python3 because a host venv's interpreter is /usr/bin/python3: with the
+# base matched to the host it is the same minor version, and the venv runs.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
+        --no-install-recommends \\
+        ca-certificates curl git less procps ripgrep python3 python3-venv \\
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g @anthropic-ai/claude-code
@@ -231,8 +248,14 @@ ARG GID=1000
 # directory to a number it cannot map is "Invalid argument". Nothing is lost
 # by that: the tab mounts its own directory over /home/agent, and on such a
 # machine the agent runs as this root, which outside is you.
-RUN groupadd -g $GID agent 2>/dev/null || true \\
-    && useradd -u $UID -g $GID -d /home/agent -s /bin/bash agent \\
+#
+# An account that already has your number goes first: node's image has a
+# `node` at 1000 and Ubuntu's an `ubuntu`, and 1000 is who most people on
+# Linux are - `useradd` would stop the build on "UID is not unique".
+RUN old=$(getent passwd $UID | cut -d: -f1); \\
+    if [ -n "$old" ] && [ "$UID" != 0 ]; then userdel "$old" || true; fi; \\
+    groupadd -g $GID agent 2>/dev/null || true; \\
+    useradd -u $UID -g $GID -d /home/agent -s /bin/bash agent \\
     && mkdir -p /home/agent && (chown $UID:$GID /home/agent || true)
 ENV HOME=/home/agent
 # The image is the version. An agent that updated itself inside a container
@@ -730,6 +753,40 @@ def image_built(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli) -> bool:
     return done.returncode == 0 and bool(done.stdout.strip())
 
 
+def host_base(release: str = "/etc/os-release") -> str:
+    """The image to build on so that the host's own programs run inside.
+
+    The host's release, where the host is an Ubuntu or a Debian - the two the
+    Dockerfile's `apt-get` can be pointed at. Anything built out there then
+    meets the C library it was built against: found on an Ubuntu 24.04 whose
+    Python environments would not start on the Debian 12 the image used to
+    be, for want of glibc 2.38. Empty everywhere else, macOS included, which
+    leaves the Dockerfile's own default.
+
+    Spelled with the registry, because podman will not guess one for a short
+    name when there is no terminal to ask at.
+    """
+    if sys.platform != "linux":
+        return ""
+    said = {}
+    try:
+        with open(release, encoding="utf-8") as fh:
+            for line in fh:
+                name, eq, value = line.strip().partition("=")
+                if eq:
+                    said[name] = value.strip().strip('"')
+    except OSError:
+        return ""
+    version = said.get("VERSION_ID", "")
+    if not version:
+        return ""
+    if said.get("ID") == "ubuntu":
+        return f"docker.io/library/ubuntu:{version}"
+    if said.get("ID") == "debian":
+        return f"docker.io/library/debian:{version}-slim"
+    return ""
+
+
 def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
                 quiet: bool = False) -> str:
     """Build the image the tabs run in. Empty string when it worked.
@@ -745,8 +802,11 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     path = write_dockerfile()
     command = [cli, "build", "-t", image, "-f", path,
                "--build-arg", f"UID={os.getuid()}",
-               "--build-arg", f"GID={os.getgid()}",
-               sandbox_dir()]
+               "--build-arg", f"GID={os.getgid()}"]
+    base = host_base()
+    if base:
+        command += ["--build-arg", f"BASE={base}"]
+    command.append(sandbox_dir())
     try:
         done = subprocess.run(command,
                               capture_output=quiet,
@@ -1323,6 +1383,95 @@ def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
     return words
 
 
+# --------------------------------------------------------------- the gpu
+
+
+# Where a distribution keeps the driver's libraries. Looked in rather than
+# asked of `ldconfig`, because the line is composed on every tab and a
+# listing is a subprocess; and these are the directories a loader inside
+# searches without being told, which is what lets a library mounted at its
+# own path be found with no cache entry for it.
+GPU_LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib64")
+GPU_LIB_NAMES = ("libcuda.so.", "libnvidia-", "libnvcuvid.so.",
+                 "libnvoptix.so.")
+
+
+def gpu_devices() -> list[str]:
+    """The NVIDIA device nodes on this machine: the cards, the control node
+    and the memory manager CUDA cannot start without. None off Linux."""
+    if sys.platform != "linux":
+        return []
+    found = []
+    for path in sorted(glob.glob("/dev/nvidia*")):
+        try:
+            if stat.S_ISCHR(os.stat(path).st_mode):
+                found.append(path)
+        except OSError:
+            pass
+    return found
+
+
+def gpu_libraries() -> list[tuple[str, str]]:
+    """The driver's libraries, as (the real file, the name a program asks
+    for). The versioned file goes onto the soname - `libcuda.so.595.71.05`
+    onto `libcuda.so.1` - because the soname is what gets loaded and
+    mounting the host's symlink mounts nothing."""
+    found = []
+    for where in GPU_LIB_DIRS:
+        try:
+            names = sorted(os.listdir(where))
+        except OSError:
+            continue
+        for name in names:
+            # A soname: `.so.` and one number. The fully versioned files
+            # are what these point at, not something to mount twice.
+            stem, dot, number = name.rpartition(".so.")
+            if not (dot and number.isdigit()
+                    and name.startswith(GPU_LIB_NAMES)):
+                continue
+            real = os.path.realpath(os.path.join(where, name))
+            if os.path.isfile(real):
+                found.append((real, os.path.join(where, name)))
+    return found
+
+
+def gpu_args(fence: Fence) -> list[str]:
+    """What lets a fenced agent use this machine's NVIDIA card, in the
+    fence's own words. Empty where there is no card.
+
+    No toolkit and no administrator: the device nodes are everybody's to
+    open, so a rootless engine can hand them over, and the driver's
+    user-space half is a handful of host files mounted read-only where a
+    loader looks. Checked on Ubuntu 24.04 with rootless podman: `nvidia-smi`
+    wanted nvidia0, nvidiactl and libnvidia-ml, and a PyTorch matmul wanted
+    nvidia-uvm and libcuda besides. Everything the driver ships is passed,
+    because what a JIT path loads later is not worth finding out one failure
+    at a time.
+
+    A namespace needs only the devices: its /usr is the host's, so the
+    libraries are already where they always were.
+    """
+    devices = gpu_devices()
+    if not devices or fence is OFF:
+        return []
+    words: list[str] = []
+    if fence is BWRAP:
+        for path in devices:
+            words += ["--dev-bind", path, path]
+        return words
+    if not fence.cli:
+        return []
+    for path in devices:
+        words += ["--device", path]
+    for real, name in gpu_libraries():
+        words += ["-v", f"{real}:{name}:ro"]
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        words += ["-v", f"{os.path.realpath(smi)}:/usr/bin/nvidia-smi:ro"]
+    return words
+
+
 # --------------------------------------------------------- does it work here
 
 
@@ -1504,7 +1653,8 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
         return inside
     # What the project has been granted, ahead of what this one command
     # line asked for, so an argument of yours still has the last word.
-    extra = [*grant_args(fence, granted(project)), *(extra or [])]
+    extra = [*gpu_args(fence), *grant_args(fence, granted(project)),
+             *(extra or [])]
     if fence is BWRAP:
         return bwrap_command(inside, project, agent, extra)
     return container_command(inside, project, agent, fence, image,

@@ -1997,3 +1997,126 @@ class TestTheBoxKeyUsesTheSandboxThisMachineHas:
         with pytest.raises(Stop):
             cmds.cmd_refence(args)
         assert seen == ["docker", "podman"]
+
+
+class TestTheGpuGoesInWithTheAgent:
+    """No toolkit and no administrator: the device nodes and the driver's
+    user-space libraries, handed over by the engine. The shape of it was
+    found by hand on an Ubuntu 24.04 with rootless podman."""
+
+    @pytest.fixture
+    def card(self, box, monkeypatch):
+        lib = "/usr/lib/x86_64-linux-gnu"
+        monkeypatch.setattr(box, "gpu_devices", lambda: [
+            "/dev/nvidia-uvm", "/dev/nvidia0", "/dev/nvidiactl"])
+        monkeypatch.setattr(box, "gpu_libraries", lambda: [
+            (f"{lib}/libcuda.so.595.71.05", f"{lib}/libcuda.so.1"),
+            (f"{lib}/libnvidia-ml.so.595.71.05", f"{lib}/libnvidia-ml.so.1")])
+        monkeypatch.setattr(box.shutil, "which",
+                            lambda name: "/usr/bin/nvidia-smi")
+        monkeypatch.setattr(box.os.path, "realpath", lambda path: path)
+        return lib
+
+    def test_a_container_gets_the_devices_and_the_driver(self, box, card):
+        words = box.gpu_args(box.PODMAN)
+        devices = [words[i + 1] for i, w in enumerate(words)
+                   if w == "--device"]
+        assert devices == ["/dev/nvidia-uvm", "/dev/nvidia0",
+                           "/dev/nvidiactl"]
+        mounts = [words[i + 1] for i, w in enumerate(words) if w == "-v"]
+        assert f"{card}/libcuda.so.595.71.05:{card}/libcuda.so.1:ro" in mounts, \
+            "the versioned file, onto the name that gets loaded"
+        assert "/usr/bin/nvidia-smi:/usr/bin/nvidia-smi:ro" in mounts
+        assert box.gpu_args(box.DOCKER) == words
+
+    def test_a_namespace_needs_only_the_devices(self, box, card):
+        """Its /usr is the host's: the libraries are where they always were."""
+        assert box.gpu_args(box.BWRAP) == [
+            "--dev-bind", "/dev/nvidia-uvm", "/dev/nvidia-uvm",
+            "--dev-bind", "/dev/nvidia0", "/dev/nvidia0",
+            "--dev-bind", "/dev/nvidiactl", "/dev/nvidiactl"]
+
+    def test_no_card_and_no_fence_are_no_words(self, box, card, monkeypatch):
+        assert box.gpu_args(box.OFF) == []
+        monkeypatch.setattr(box, "gpu_devices", lambda: [])
+        assert box.gpu_args(box.PODMAN) == []
+
+    def test_a_tabs_line_carries_it_and_still_reads_back(self, box, sticky,
+                                                         card):
+        line = box.refence("claude --resume abc", box.PODMAN, "/p",
+                           sticky.CLAUDE)
+        assert "--device /dev/nvidia0" in line
+        assert box.fenced_by(line) == "podman"
+        assert box.inner_command(line) == "claude --resume abc"
+
+    def test_only_sonames_are_mounted(self, box, tmp_path, monkeypatch):
+        """`libcuda.so.1`, not the symlink `libcuda.so` and not the versioned
+        file a second time; and nothing that is not the driver's."""
+        for name in ("libcuda.so.595.71.05", "libnvidia-ml.so.595.71.05",
+                     "libc.so.6"):
+            (tmp_path / name).write_text("")
+        os.symlink("libcuda.so.595.71.05", tmp_path / "libcuda.so.1")
+        os.symlink("libcuda.so.1", tmp_path / "libcuda.so")
+        os.symlink("libnvidia-ml.so.595.71.05", tmp_path / "libnvidia-ml.so.1")
+        monkeypatch.setattr(box, "GPU_LIB_DIRS", (str(tmp_path),))
+        real = os.path.realpath(tmp_path)
+        assert box.gpu_libraries() == [
+            (f"{real}/libcuda.so.595.71.05", f"{tmp_path}/libcuda.so.1"),
+            (f"{real}/libnvidia-ml.so.595.71.05",
+             f"{tmp_path}/libnvidia-ml.so.1")]
+
+
+class TestTheImageMatchesTheHost:
+    """A Python environment built on the host is a symlink to the host's
+    python, and that python wants the host's C library: on Debian 12 an
+    Ubuntu 24.04 venv is "GLIBC_2.38 not found"."""
+
+    def release(self, tmp_path, text):
+        path = tmp_path / "os-release"
+        path.write_text(text)
+        return str(path)
+
+    def test_an_ubuntu_or_debian_host_names_its_own_release(self, box,
+                                                            tmp_path,
+                                                            monkeypatch):
+        monkeypatch.setattr(box.sys, "platform", "linux")
+        assert box.host_base(self.release(
+            tmp_path, 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n')) == \
+            "docker.io/library/ubuntu:24.04"
+        assert box.host_base(self.release(
+            tmp_path, 'ID=debian\nVERSION_ID="12"\n')) == \
+            "docker.io/library/debian:12-slim"
+        assert box.host_base(self.release(
+            tmp_path, 'ID=fedora\nVERSION_ID=41\n')) == "", \
+            "the Dockerfile says apt-get, and that is not everybody's"
+        assert box.host_base(str(tmp_path / "missing")) == ""
+
+    def test_a_mac_keeps_the_default(self, box, tmp_path, monkeypatch):
+        monkeypatch.setattr(box.sys, "platform", "darwin")
+        assert box.host_base(self.release(
+            tmp_path, 'ID=ubuntu\nVERSION_ID="24.04"\n')) == ""
+
+    def test_the_build_is_told(self, box, monkeypatch):
+        seen = []
+
+        class Done:
+            returncode = 0
+
+        monkeypatch.setattr(box, "host_base",
+                            lambda: "docker.io/library/ubuntu:24.04")
+        monkeypatch.setattr(box.subprocess, "run",
+                            lambda words, **k: seen.append(words) or Done())
+        assert box.build_image(cli="podman") == ""
+        assert "BASE=docker.io/library/ubuntu:24.04" in seen[0]
+        assert seen[0][-1] == box.sandbox_dir()
+
+    def test_the_dockerfile_can_be_built_on_another_base(self, box):
+        text = box.DOCKERFILE
+        assert text.index("ARG BASE=") < text.index("FROM ${BASE}")
+        assert "COPY --from=node /usr/local/ /usr/local/" in text
+        assert "python3" in text, "a host venv's interpreter is /usr/bin/python3"
+
+    def test_an_account_already_at_your_number_makes_way(self, box):
+        """node's image has `node` at 1000 and Ubuntu's has `ubuntu`, and
+        1000 is who most people on Linux are."""
+        assert 'userdel "$old"' in box.DOCKERFILE

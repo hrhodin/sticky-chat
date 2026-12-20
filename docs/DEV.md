@@ -1529,6 +1529,17 @@ and built. `what_to_do` reads the three sysctls that refuse bwrap a user
 namespace, and `store_notes` says when a rootless engine's image store is on
 a network filesystem or nearly full.
 
+**The GPU and the base.** `gpu_args` is put on every line by `refence`,
+ahead of the grants: `--device` for each `/dev/nvidia*` character device, the
+driver's sonames (`gpu_libraries`: real file onto `libcuda.so.1` and the
+rest) and `nvidia-smi`, read-only; `--dev-bind` of the devices alone for
+bwrap. Found by hand on Ubuntu 24.04 with rootless podman - nvidia0 +
+nvidiactl + libnvidia-ml for `nvidia-smi`, nvidia-uvm + libcuda for a PyTorch
+matmul - and not yet run through sticky there. `host_base` passes
+`--build-arg BASE=` so the image is the host's own Ubuntu or Debian release;
+the Dockerfile copies node out of node's image onto it. Both bases were built
+with docker on a Mac, uid 1000, and ran `claude --version` and `python3`.
+
 **The namespace fence.** `bwrap`, and untested: written from bubblewrap's
 documentation on a machine that cannot run it, so the tests cover the
 composed line and one integration test skips itself everywhere but Linux.
