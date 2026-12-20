@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import argparse
 import os
 import re
 import shlex
@@ -65,6 +66,8 @@ from .sandbox import (
     fence_choices,
     fence_named,
     fenced_by,
+    grant,
+    granted,
     home_of,
     image_built,
     inner_command,
@@ -73,13 +76,17 @@ from .sandbox import (
     refence,
     rejoin,
     remember,
+    revoke,
+    store_notes,
     remembered,
     runs_in_image,
     split_command,
     suggested_fence,
+    try_out,
     unavailable,
     unreachable,
     warm_up,
+    what_to_do,
 )
 from .sidebar import AUTO_FOREVER, AUTO_STEP, press_enter
 from .store import (
@@ -2345,6 +2352,10 @@ def open_project_prompt(tm: Tmux, binary: str, args) -> int:
         command += ["--sandbox-image", args.sandbox_image]
     for word in getattr(args, "sandbox_arg", None) or []:
         command += ["--sandbox-arg", word]
+    for word in getattr(args, "allow_read", None) or []:
+        command += ["--allow-read", word]
+    for word in getattr(args, "allow_write", None) or []:
+        command += ["--allow-write", word]
     if args.dir:
         command.append(args.dir)
 
@@ -2445,6 +2456,16 @@ def fence_tab(command: str, project: str, agent: Agent, args,
         fence = fence_named(default_fence())
     if not fence or not fence.needs:
         return refence(command, fence, project, agent) if fence else command
+    # Written down before the line is composed, because composing is what
+    # reads them: `--allow-read` is `sticky-chat grant` said at the door, and
+    # the next tab on this project has it without being told again.
+    for write, paths in ((False, getattr(args, "allow_read", None)),
+                         (True, getattr(args, "allow_write", None))):
+        for path in paths or []:
+            problem = grant(project, path, write)
+            if problem:
+                die(f"--allow-{'write' if write else 'read'} {path}: "
+                    f"{problem}")
     why = unavailable(fence)
     extra = list(getattr(args, "sandbox_arg", None) or [])
     if not why:
@@ -2557,6 +2578,8 @@ def hand_over(tm: Tmux, pane: str, args, want) -> int:
         again += ["--client", client]
     if getattr(args, "anyway", False):
         again.append("--anyway")
+    if getattr(args, "again", False):
+        again.append("--again")
     if getattr(args, "sandbox_image", None):
         again += ["--sandbox-image", args.sandbox_image]
     for word in getattr(args, "sandbox_arg", None) or []:
@@ -2668,7 +2691,8 @@ def cmd_refence(args) -> int:
     agent = agent_of(tm, pane)
     project = resolve_project(tm, pane, args.project)
     command = launched_as(tm, pane, agent)
-    if fenced_by(command) == want.name:
+    again = bool(getattr(args, "again", False)) and want is not OFF
+    if fenced_by(command) == want.name and not again:
         tell(tm, args.client, "this tab is already running on your machine"
              if want is OFF else "this tab is already in a namespace"
              if want is BWRAP else f"this tab is already in a {want.name} box")
@@ -2797,7 +2821,13 @@ def cmd_refence(args) -> int:
     engine = was.cli if was and was.cli else ""
     left = (f" - the container it was in would not stop, so it is still "
             f"running: {engine} ps") if stuck and engine else ""
-    if want is OFF:
+    if again and fenced_by(command) == want.name:
+        reach = ", ".join(f"{where} ({'read and write' if write else 'read'})"
+                          for where, write in granted(project))
+        said = (f"{agent.short} restarted in its {want.name} fence and "
+                f"reaches this project" + (f" and {reach}" if reach else
+                                           " and nothing else"))
+    elif want is OFF:
         said = f"{agent.short} is back on your machine"
     elif want is BWRAP:
         said = (f"{agent.short} is in a namespace: this project and your "
@@ -3043,6 +3073,77 @@ def cmd_auto(args) -> int:
     return 0
 
 
+def cmd_grant(args) -> int:
+    """Let a project's fenced agent reach one more folder, now.
+
+    A fence holds the project and nothing else, and what an agent turns out
+    to need is found out halfway through: the dataset on the shared drive,
+    the sibling checkout it has to read. The kernel has no "ask me when it
+    tries" - a namespace's mounts and a container's volumes are settled when
+    it starts - so the nearest honest thing is this: the path goes on the
+    project's list, and the tab you are in is restarted behind the same
+    fence with the list applied. Same window, same notes, same conversation,
+    resumed; a turn in flight is interrupted, exactly as `C-g B` does.
+
+    Read-only unless `--write` says otherwise, because the common case is
+    data and the expensive mistake is the other one. With no path it says
+    what the project holds. `--revoke` takes one back, and restarts the tab
+    the same way - a grant that stayed mounted until the next restart would
+    be a revoke that had not happened.
+
+    A tab that is not fenced has nothing to restart: the path is written
+    down for the day one is, and said so.
+    """
+    tm = Tmux(args.socket) if args.socket else None
+    pane = (claude_pane(tm, args.pane) or args.pane) if tm else None
+    if tm and pane and not tm.pane_exists(pane):
+        pane = None
+    project = (resolve_project(tm, pane, args.project) if tm
+               else os.path.abspath(args.project or os.getcwd()))
+    client = getattr(args, "client", None)
+
+    def say(message: str) -> None:
+        if tm:
+            tell(tm, client, message)
+        else:
+            print(f"sticky: {message}", file=sys.stderr)
+
+    path = (args.path or "").strip()
+    if not path:
+        held = granted(project)
+        if not held:
+            print(f"sticky: {project} is granted nothing beyond itself")
+        for where, write in held:
+            print(f"  {'read+write' if write else 'read      '}  {where}")
+        return 0
+    if args.revoke:
+        if not revoke(project, path):
+            say(f"{path} was not granted to {project}")
+            return 1
+        done = f"{path} is taken back"
+    else:
+        problem = grant(project, path, args.write)
+        if problem:
+            say(problem)
+            return 1
+        done = (f"{project} may now "
+                f"{'read and write' if args.write else 'read'} "
+                f"{os.path.abspath(os.path.expanduser(path))}")
+    fence = fenced_by(launched_as(tm, pane, agent_of(tm, pane))) \
+        if tm and pane else ""
+    if not fence or fence == OFF.name:
+        say(done + (" - this tab is not fenced, so nothing restarts"
+                    if pane else " - fenced tabs opened from now on have it"))
+        return 0
+    # The move `C-g B` makes, to the fence the tab is already behind: it
+    # checks the fence, carries the conversation and respawns the pane, and
+    # composing the line again is what puts the list on it.
+    return cmd_refence(argparse.Namespace(
+        socket=args.socket, pane=pane, project=project, client=client,
+        sandbox=fence, again=True, anyway=False, sandbox_image=None,
+        sandbox_arg=None, quiet=getattr(args, "quiet", False), store=None))
+
+
 def cmd_sandbox(args) -> int:
     """Say what a fenced tab would run in, and build what it needs.
 
@@ -3109,11 +3210,31 @@ def cmd_sandbox(args) -> int:
                       else f", {image} not built yet")
             if fence.keep_id and one_uid(fence.cli):
                 state += ", one uid: the agent is root in there, and you out here"
+        # Then the only check that counts: start it, once, around a
+        # throwaway project, and see a file come back owned by you. Only a
+        # fence that could open a tab right now - one that is installed,
+        # answering and has its image - because anything less has already
+        # said why not on the line above.
+        tried = None
+        if fence.needs and not why and (
+                not fence.uses_image or image_built(image, fence.cli)):
+            tried = try_out(fence, CLAUDE, image)
         # "ready" of a fence nobody has run would be the wrong half of the
         # truth: this machine can start it, and nobody has watched it work.
         label = fence.label if fence.tested else f"{fence.label}, untested"
         print(f"  {fence.name:<8} {fence.blurb}")
         print(f"  {'':<8} {DIM}{label}{RESET}, {state}")
+        width = max(40, terminal_width() - 12)
+        if tried is not None:
+            for line in wrap("tried just now: it starts, and what it writes "
+                             "into a project comes back yours" if not tried
+                             else f"tried just now, and it does not hold a "
+                                  f"tab: {tried}", width, 3):
+                print(f"  {'':<8} {line}")
+        for note in ([what_to_do(fence, why)] if why else
+                     store_notes(fence)):
+            for line in wrap(note, width, 3) if note else []:
+                print(f"  {'':<8} {line}")
         # The half the prompt has no room for: what keeping this fence
         # working asks of you.
         for line in wrap(fence.costs, max(40, terminal_width() - 12), 3):

@@ -1512,6 +1512,23 @@ message naming `sticky-chat sandbox --build`. The three checks that could
 leave a tab dead - no daemon, no image, no such program in it - all happen
 before anything is killed.
 
+**Grants.** `~/.sticky/sandbox/grants.json`, one list of `{path, write}` per
+project path. `grant`/`revoke`/`granted` keep it, `grant_args` says it in a
+fence's own words (`-v p:p[:ro]`, or `--ro-bind p p` / `--bind p p`), and
+`refence` puts it on every line it composes, ahead of `--sandbox-arg`. So
+`--allow-read`/`--allow-write` only write the list down before the line is
+built, and `cmd_grant` is `cmd_refence` to the fence the tab is already
+behind (`--again`), which is what respawns the pane and resumes the
+conversation. Checked live against docker: absent, granted, readable and not
+writable, revoked, absent.
+
+**Whether a fence works.** `try_out` runs a tab's own line with `-it` made
+`-i` around a scratch project and wants a file back owned by you;
+`sticky-chat sandbox` runs it for every fence that is installed, answering
+and built. `what_to_do` reads the three sysctls that refuse bwrap a user
+namespace, and `store_notes` says when a rootless engine's image store is on
+a network filesystem or nearly full.
+
 **The namespace fence.** `bwrap`, and untested: written from bubblewrap's
 documentation on a machine that cannot run it, so the tests cover the
 composed line and one integration test skips itself everywhere but Linux.

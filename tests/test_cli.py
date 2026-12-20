@@ -243,6 +243,13 @@ class TestGeneratedConfig:
         assert len(mouse) == 2
         assert all("--auto" in line for line in mouse)
 
+    def test_g_asks_for_a_folder_and_grants_it_to_the_tab(self, config):
+        """Read-only from the key; writable is typed on purpose."""
+        keys = [line for line in config if line.startswith("bind G ")]
+        assert len(keys) == 1
+        assert "command-prompt" in keys[0] and " grant " in keys[0]
+        assert "--write" not in keys[0]
+
     def test_selecting_never_reaches_the_clipboard(self, config):
         """Only C-c does. tmux's copy commands send what they copy to the
         terminal's clipboard too, so a drag or N must not use one."""

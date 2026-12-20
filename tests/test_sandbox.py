@@ -874,6 +874,63 @@ def boxes(cli: str = "docker") -> set[str]:
 @pytest.mark.integration
 @pytest.mark.skipif(not engine_ready("docker"),
                     reason="needs docker and `sticky-chat sandbox --build`")
+def test_a_boxed_tab_is_granted_a_folder_without_closing(
+        tmux, server, run_sticky, project, tmp_path_factory):
+    """`sticky-chat grant`, and `C-g G`. The folder is not there, the grant
+    is made, and the same pane - same sidebar, a new container - has it,
+    read-only. Taking it back takes it out again."""
+    data = str(tmp_path_factory.mktemp("granted").resolve())
+    with open(os.path.join(data, "seen.txt"), "w") as fh:
+        fh.write("from outside\n")
+
+    def shows(keys, *wanted):
+        tmux("send-keys", "-t", pane, "clear; " + keys, "Enter")
+        screen = ""
+        for _ in range(50):
+            screen = tmux("capture-pane", "-p", "-t", pane).replace("\n", "")
+            if any(word in screen for word in wanted):
+                return screen
+            time.sleep(0.3)
+        return screen
+
+    before = boxes()
+    pane = run_sticky("start", project, "--detach", "--agent", "shell",
+                      "--agent-cmd", "bash --norc -i",
+                      "--sandbox", "docker").strip()
+    assert pane
+    try:
+        first = wait_for(lambda: boxes() - before)
+        assert first, "the tab is a container"
+        partner = tmux("show-options", "-pqv", "-t", pane,
+                       "@sticky_partner").strip()
+        look = f"cat {data}/seen.txt"
+        assert "No such file" in shows(look, "No such file", "from outside")
+
+        run_sticky("grant", data, "--pane", pane)
+        second = wait_for(lambda: boxes() - before - first)
+        assert second, "restarted, in a container of its own"
+        assert "from outside" in shows(look, "from outside", "No such file")
+        said = shows(f"touch {data}/new 2>&1", "Read-only", "denied")
+        assert "Read-only" in said or "denied" in said, said
+        assert not os.path.exists(os.path.join(data, "new"))
+        assert tmux("show-options", "-pqv", "-t", pane,
+                    "@sticky_partner").strip() == partner, \
+            "and the same sidebar beside it"
+        assert not wait_for(lambda: first & boxes(), gone=True), \
+            "the container it left is gone"
+
+        run_sticky("grant", data, "--revoke", "--pane", pane)
+        wait_for(lambda: boxes() - before - first - second)
+        assert "No such file" in shows(look, "No such file", "from outside")
+    finally:
+        tmux("kill-window", "-t", pane)
+        run_sticky("grant", data, "--revoke", "--project", project,
+                   check=False)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not engine_ready("docker"),
+                    reason="needs docker and `sticky-chat sandbox --build`")
 def test_a_running_tab_moves_into_a_box_and_back(tmux, server, run_sticky,
                                                  project):
     """`C-g B` and `C-g b`. The pane is respawned rather than replaced, which
@@ -1483,8 +1540,8 @@ class TestWhetherTheAgentIsInThere:
         why = box.unreachable(box.BWRAP, "/home/me/.local/bin/claude", "/p")
         assert why and "would not be there" in why
         assert "the home bwrap replaces" in why, "which is why, precisely"
-        assert "--sandbox-arg=/home/me/.local/bin" in why, \
-            "and it says how to let it in, joined on so argparse takes it"
+        assert "sticky-chat grant /home/me/.local/bin" in why, \
+            "and it says how to let it in"
 
     def test_a_program_in_the_project_is_in_there(self, box, tmp_path):
         """A repository's own `./bin/agent` is bound writable with the rest
@@ -1510,7 +1567,7 @@ class TestWhetherTheAgentIsInThere:
         reading it twice."""
         why = box.unreachable(box.BWRAP, "/srv/tools/agent", "/p")
         assert "none of the directories" in why
-        assert "--sandbox-arg=/srv/tools" in why
+        assert "sticky-chat grant /srv/tools" in why
 
     def test_a_program_nobody_has_gets_no_opinion(self, box):
         """A tab that would not have started unfenced either is not the
@@ -1704,3 +1761,148 @@ def test_a_running_tab_moves_into_a_namespace_and_back(tmux, server,
             "unfencing left the old one running"
     finally:
         tmux("kill-window", "-t", pane)
+
+
+class TestWhatAProjectHasBeenGranted:
+    """A fence holds the project and nothing else; the list is how one more
+    folder gets in, and it belongs to the project rather than to a tab."""
+
+    def test_a_grant_is_read_only_until_it_is_said_otherwise(self, box,
+                                                             tmp_path):
+        data = tmp_path / "data"
+        data.mkdir()
+        assert box.grant("/p", str(data)) == ""
+        assert box.granted("/p") == [(str(data), False)]
+        assert box.grant("/p", str(data), write=True) == ""
+        assert box.granted("/p") == [(str(data), True)], \
+            "one row per path: saying it again changes it"
+        assert box.granted("/q") == [], "and it is this project's alone"
+
+    def test_what_is_not_there_and_the_whole_disk_are_refused(self, box,
+                                                              tmp_path):
+        assert "no such path" in box.grant("/p", str(tmp_path / "nope"))
+        assert "whole disk" in box.grant("/p", "/")
+        assert box.granted("/p") == []
+
+    def test_a_grant_can_be_taken_back(self, box, tmp_path):
+        box.grant("/p", str(tmp_path))
+        assert box.revoke("/p", str(tmp_path)) is True
+        assert box.revoke("/p", str(tmp_path)) is False
+        assert box.granted("/p") == []
+
+    def test_each_fence_is_told_in_its_own_words(self, box, tmp_path,
+                                                 monkeypatch):
+        """The same path at the same path, and read-only is the fence's own
+        spelling of it."""
+        monkeypatch.setattr(box, "relabel", lambda: "")
+        ro, rw = str(tmp_path / "ro"), str(tmp_path / "rw")
+        os.mkdir(ro), os.mkdir(rw)
+        held = [(ro, False), (rw, True), (str(tmp_path / "gone"), False)]
+        assert box.grant_args(box.DOCKER, held) == \
+            ["-v", f"{ro}:{ro}:ro", "-v", f"{rw}:{rw}"]
+        assert box.grant_args(box.PODMAN, held) == \
+            box.grant_args(box.DOCKER, held)
+        assert box.grant_args(box.BWRAP, held) == \
+            ["--ro-bind", ro, ro, "--bind", rw, rw]
+
+    def test_a_labelled_machine_labels_a_grant_too(self, box, tmp_path,
+                                                   monkeypatch):
+        monkeypatch.setattr(box, "relabel", lambda: ":z")
+        here = str(tmp_path)
+        assert box.grant_args(box.PODMAN, [(here, False), (here, True)]) == \
+            ["-v", f"{here}:{here}:ro,z", "-v", f"{here}:{here}:z"]
+
+    def test_every_line_composed_for_the_project_carries_them(
+            self, box, sticky, tmp_path, monkeypatch):
+        """Opened, moved or restarted: `refence` is where they go on, so no
+        caller has to remember - and the line still reads back."""
+        monkeypatch.setattr(box, "relabel", lambda: "")
+        data = str(tmp_path / "data")
+        os.mkdir(data)
+        box.grant("/p", data)
+        for fence in (box.DOCKER, box.PODMAN, box.BWRAP):
+            line = box.refence("claude --resume abc", fence, "/p",
+                               sticky.CLAUDE)
+            words = shlex.split(line)
+            assert f"{data}:{data}:ro" in words or \
+                words[words.index("--ro-bind", words.index("--chdir")) + 1] \
+                == data
+            assert box.fenced_by(line) == fence.name
+            assert box.inner_command(line) == "claude --resume abc"
+        assert data not in box.refence("claude", box.DOCKER, "/q",
+                                       sticky.CLAUDE)
+        assert box.refence("claude", box.OFF, "/p", sticky.CLAUDE) == "claude"
+
+    def test_a_granted_folder_is_somewhere_the_agent_can_be(self, box,
+                                                            tmp_path,
+                                                            monkeypatch):
+        """bwrap replaces your home, and an agent installed under it is not
+        in there - until its folder is granted."""
+        home = tmp_path / "home"
+        tools = home / ".local" / "bin"
+        tools.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        program = str(tools / "claude")
+        assert box.unreachable(box.BWRAP, program, "/p")
+        box.grant("/p", str(tools))
+        assert box.unreachable(box.BWRAP, program, "/p") == ""
+
+
+class TestWhetherAFenceWorksHere:
+
+    def test_a_refused_namespace_is_traced_to_the_setting_behind_it(
+            self, box, monkeypatch):
+        """bwrap says "setting up uid map: Permission denied"; what is worth
+        adding is which switch on this machine said so, and whose it is."""
+        monkeypatch.setattr(box.sys, "platform", "linux")
+        on = {"/proc/sys/kernel/apparmor_restrict_unprivileged_userns": "1"}
+        monkeypatch.setattr(box, "setting_of", lambda path: on.get(path, ""))
+        said = box.what_to_do(box.BWRAP, "bwrap: setting up uid map: "
+                                         "Permission denied")
+        assert "AppArmor" in said and "administrator" in said
+        assert box.what_to_do(box.BWRAP, "") == ""
+        assert box.what_to_do(box.DOCKER, "docker is not installed") == ""
+        on.clear()
+        on["/proc/sys/user/max_user_namespaces"] = "0"
+        assert "max_user_namespaces" in box.what_to_do(box.BWRAP, "refused")
+
+    def test_trying_it_runs_a_tabs_own_line_without_the_terminal(
+            self, box, sticky, monkeypatch):
+        """The check that counts: the fence is started for real, and what it
+        wrote into the project has to come back yours."""
+        seen = {}
+
+        class Done:
+            returncode, stdout, stderr = 0, "0\n", "WARN[0000] slow\n"
+
+        def run(words, **kwargs):
+            seen["words"] = words
+            project = words[words.index("-w") + 1]
+            open(os.path.join(project, "sticky-try"), "w").close()
+            return Done()
+
+        monkeypatch.setattr(box.subprocess, "run", run)
+        assert box.try_out(box.PODMAN, sticky.CLAUDE) == ""
+        assert "-it" not in seen["words"] and "-i" in seen["words"]
+        assert seen["words"][0] == "podman"
+        assert not [name for name in os.listdir(box.sandbox_dir())
+                    if name.startswith("try-")], "and it clears up"
+
+    def test_a_fence_that_fails_says_what_the_engine_said(self, box, sticky,
+                                                          monkeypatch):
+        class Done:
+            returncode, stdout = 125, ""
+            stderr = "WARN[0000] network store\nError: no subuid ranges\n"
+
+        monkeypatch.setattr(box.subprocess, "run", lambda *a, **k: Done())
+        assert box.try_out(box.PODMAN, sticky.CLAUDE) == \
+            "Error: no subuid ranges"
+
+    def test_a_file_that_never_arrived_is_a_fence_that_does_not_hold(
+            self, box, sticky, monkeypatch):
+        class Done:
+            returncode, stdout, stderr = 0, "0\n", ""
+
+        monkeypatch.setattr(box.subprocess, "run", lambda *a, **k: Done())
+        assert "not reaching the fence" in box.try_out(box.DOCKER,
+                                                       sticky.CLAUDE)

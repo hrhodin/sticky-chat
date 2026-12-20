@@ -404,6 +404,7 @@ tmux keeps whatever prefix you configured.
 | `C-g o` | reopen a closed tab: lists what is remembered, a number picks |
 | `C-g ,`, or double-click the tab you are in | rename the tab; the name comes back with it on resume, and an empty one puts the project's back |
 | `C-g B` `C-g b` | box this tab in a container, or take it back out |
+| `C-g G` | let this tab's fenced agent read one more folder: asks for the path, restarts the tab behind the same fence |
 | `C-g a` `C-g A` | carry on for five more turns (stacks), or until told otherwise |
 | `C-g k` | stop what the tab is running — not the tab |
 | `C-c`, `y`, `M-c` in copy mode | copy the selection to the clipboard; ⌘C sends `M-c` with one line of terminal config |
@@ -600,6 +601,7 @@ back the map is frozen, so nothing moves under you.
 | `sticky-chat fork` | branch the conversation into a new tab |
 | `sticky-chat sandbox [--build [HOW]] [--set off\|docker\|podman\|bwrap]` | what fences an agent tab, build the image for an engine, change the default |
 | `sticky-chat refence --sandbox off\|docker\|podman\|bwrap` | move a running tab into a box, or out of one |
+| `sticky-chat grant PATH [--write] [--revoke]` | let a project's fenced agent reach another folder, and restart the tab you are in so it does; no path lists what is granted |
 | `sticky-chat auto [--add N] [--forever] [--off]` | say `continue` when the agent stops of its own accord |
 | `sticky-chat kill [--list]` | stop everything the tab started, keeping the tab |
 | `sticky-chat restore` | reopen a sidebar you closed |
@@ -778,6 +780,14 @@ rewritten afterwards — add the toolchain your projects need to it and run
 mean. `sticky-chat sandbox` on its own says what this machine can run, which
 images are built, and where the agent's home is.
 
+It also tries each fence that could open a tab — starts it once around a
+throwaway project and checks that a file written inside comes back owned by
+you — because a fence can be installed, answering and built and still not
+hold a tab. One that will not start is traced to the setting behind it where
+that can be read: on Ubuntu 24.04, for instance, `bwrap` is refused by
+AppArmor's rule about user namespaces, which is an administrator's to change,
+and it says so rather than leaving you with "Permission denied".
+
 A build that stops at step 2 saying `setgroups 65534 failed — Operation not
 permitted` is apt trying to drop privileges inside a rootless container whose
 uid map has one id in it, which is what a podman with no `/etc/subuid` ranges
@@ -874,8 +884,39 @@ should not go quiet for three minutes, so a missing image sends you to
 Unboxing takes the container with it, so boxing and unboxing all afternoon
 leaves one container and not a pile of them.
 
-`--sandbox-arg` is the escape hatch, repeatable, for anything else the
-container needs — another mount, another variable:
+### One more folder
+
+A fence holds the project and nothing else, and what an agent needs beyond
+it is usually found out halfway through: the dataset on the shared drive, the
+checkout next door. `sticky-chat grant PATH` lets it in — read-only, or
+`--write` — and `C-g G` asks for the path from inside the tab:
+
+```sh
+sticky-chat grant /vol/data/experiment-7          # read-only
+sticky-chat grant ~/Code/shared-lib --write
+sticky-chat grant                                 # what this project holds
+sticky-chat grant /vol/data/experiment-7 --revoke
+```
+
+Only what you name: granting `/vol/data/experiment-7` leaves the rest of
+`/vol/data` as absent as it was. The path appears inside at its own path, in
+every fence, so nothing either side says about it has to be translated.
+
+It is remembered for the project, not the tab, so the next tab opened on the
+project and the same tab after `resume` have it too. `--allow-read PATH` and
+`--allow-write PATH` on `start` and `new` are the same grant said at the
+door.
+
+There is no asking at the moment the agent reaches for a file. A
+namespace's mounts and a container's volumes are settled when it starts, so
+the tab is restarted behind the same fence with the list applied: the same
+window, sidebar, notes and conversation, resumed — and a turn in flight
+interrupted, exactly as `C-g B` does. Run from a shell outside tmux it only
+writes the list down. `sticky-chat refence --sandbox <fence> --again` is the
+restart on its own.
+
+`--sandbox-arg` is the escape hatch, repeatable, for anything a grant does
+not say — a mount at a different path, another variable:
 
 ```sh
 sticky-chat start ~/Code/thing --sandbox docker \

@@ -96,6 +96,7 @@ engine the tab will actually use.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -374,9 +375,9 @@ FENCES = (OFF, DOCKER, PODMAN, BWRAP)
 # container at a prompt has no other way of learning before it starts.
 FENCE_NOTES = (
     "none of them fence the network: what reaches the API reaches the rest",
-    "a container holds this project and nothing else - a mounted drive, a "
-    "sibling repo, /Volumes: put one in with --sandbox-arg=-v, and end it "
-    ":ro to put it in read-only",
+    "a fence holds this project and nothing else - a mounted drive, a "
+    "sibling repo, /Volumes: let one in with `sticky-chat grant PATH` "
+    "(read-only; --write to change that), remembered for the project",
     "a container's toolchain is the image's, so what your project builds "
     "with goes in the Dockerfile",
     "the first container tab on this machine builds that image: a few "
@@ -1146,6 +1147,7 @@ def unreachable(fence: Fence, command: str, project: str,
     # projects are - is bound back over the top of it and a `./bin/agent`
     # of its own is as much in there as /usr is.
     yours = [word for word in (extra or []) if word.startswith("/")]
+    yours += [where for where, _ in granted(project)]
     if any(under(path, root)
            for root in (*yours, os.path.abspath(project))):
         return ""
@@ -1162,16 +1164,9 @@ def unreachable(fence: Fence, command: str, project: str,
 
 
 def let_in(where: str) -> str:
-    """How to say "and this directory too" on a command line.
-
-    Spelled `--sandbox-arg=` rather than as two words because the value
-    starts with a dash, and argparse takes a dashed value only when it is
-    joined on - which is a thing to get right in the message rather than in
-    the reply to the bug report.
-    """
-    where = where or "/"
-    return (f"--sandbox-arg=--ro-bind-try --sandbox-arg={where} "
-            f"--sandbox-arg={where}")
+    """How to say "and this directory too": the grant, which is remembered
+    for the project and spelled the same for every fence."""
+    return f"`sticky-chat grant {where or '/'}`"
 
 
 def carry_history(agent: Agent, project: str, session: str,
@@ -1216,6 +1211,266 @@ def carry_history(agent: Agent, project: str, session: str,
     return True, ""
 
 
+# ---------------------------------------------------------------- grants
+
+
+# What else a project's fenced tabs may reach, beyond the project itself:
+# one list per project, kept beside the choice. A list and not a flag on a
+# command line, because the tab is not the unit that matters - the next tab
+# on the same project wants the same data directory, and so does the same
+# tab after `resume`. `--allow-read`, `--allow-write` and `sticky-chat grant`
+# all write here, and `refence` reads it every time it composes a line.
+def grants_file() -> str:
+    return os.path.join(sandbox_dir(), "grants.json")
+
+
+def all_grants() -> dict:
+    try:
+        with open(grants_file(), encoding="utf-8") as fh:
+            held = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return held if isinstance(held, dict) else {}
+
+
+def granted(project: str) -> list[tuple[str, bool]]:
+    """What `project` has been let reach, as (path, whether it may write)."""
+    rows = all_grants().get(os.path.abspath(project)) or []
+    return [(str(row["path"]), bool(row.get("write")))
+            for row in rows if isinstance(row, dict) and row.get("path")]
+
+
+def clean_path(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(path.strip()))
+
+
+def grant(project: str, path: str, write: bool = False) -> str:
+    """Let `project`'s fenced tabs reach `path`. Why not, or empty.
+
+    A path that is there, and not the whole disk: a grant of `/` is the
+    fence taken down with an extra step, and `--sandbox off` says that in
+    one. Said again for a path already held, it changes read to write or
+    back - the list has one row per path.
+    """
+    where = clean_path(path)
+    if where == "/":
+        return "that is the whole disk - `--sandbox off` is the way to say it"
+    if not os.path.exists(where):
+        return f"no such path: {where}"
+    held = all_grants()
+    key = os.path.abspath(project)
+    rows = [row for row in held.get(key) or []
+            if isinstance(row, dict) and row.get("path") != where]
+    rows.append({"path": where, "write": bool(write)})
+    held[key] = rows
+    return _keep_grants(held)
+
+
+def revoke(project: str, path: str) -> bool:
+    """Take `path` back off the list. Whether it was on it."""
+    where, held = clean_path(path), all_grants()
+    key = os.path.abspath(project)
+    rows = held.get(key) or []
+    left = [row for row in rows
+            if not (isinstance(row, dict) and row.get("path") == where)]
+    if len(left) == len(rows):
+        return False
+    if left:
+        held[key] = left
+    else:
+        held.pop(key, None)
+    _keep_grants(held)
+    return True
+
+
+def _keep_grants(held: dict) -> str:
+    try:
+        os.makedirs(sandbox_dir(), exist_ok=True)
+        scratch = grants_file() + ".new"
+        with open(scratch, "w", encoding="utf-8") as fh:
+            json.dump(held, fh, indent=1, sort_keys=True)
+        os.replace(scratch, grants_file())
+    except OSError as exc:
+        return f"the grant could not be written down: {exc}"
+    return ""
+
+
+def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
+    """The list, in the words this fence takes: each path at its own path.
+
+    The one place the two spellings meet. A container says `-v here:here`
+    and ends it `:ro` to make it read-only; bubblewrap says `--ro-bind` or
+    `--bind` and the path twice. Paths that have gone since they were
+    granted are passed over - an engine asked to mount what is not there
+    either refuses the whole tab or makes the directory, as root, and neither
+    is what a stale row should cost.
+    """
+    words: list[str] = []
+    label = relabel().lstrip(":") if fence.cli else ""
+    for where, write in grants:
+        if not os.path.exists(where):
+            continue
+        if fence is BWRAP:
+            words += ["--bind" if write else "--ro-bind", where, where]
+        elif fence.cli:
+            how = ",".join(part for part in ("" if write else "ro", label)
+                           if part)
+            words += ["-v", f"{where}:{where}" + (f":{how}" if how else "")]
+    return words
+
+
+# --------------------------------------------------------- does it work here
+
+
+# Filesystems that are somebody else's disk. A rootless engine keeps its
+# images in your home, and an image store on one of these is slow at best:
+# the layers are thousands of small files, and the overlay tricks an engine
+# uses to stack them are things a network filesystem only partly does.
+NETWORK_FS = frozenset({"nfs", "nfs4", "ceph", "cifs", "smb3", "lustre",
+                        "gpfs", "beegfs", "afs", "glusterfs", "9p",
+                        "fuse.sshfs", "fuse.ceph"})
+
+
+def setting_of(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def filesystem_of(path: str) -> str:
+    """The type of the filesystem `path` is on, from the kernel's own table.
+    Empty where there is no such table, which is everywhere but Linux."""
+    best, kind = "", ""
+    try:
+        with open("/proc/mounts", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                at = parts[1].replace("\\040", " ")
+                if under(path, at) and len(at) >= len(best):
+                    best, kind = at, parts[2]
+    except OSError:
+        return ""
+    return kind
+
+
+def what_to_do(fence: Fence, why: str) -> str:
+    """What stands behind a fence that will not start, and who can move it.
+
+    `unavailable` says what the program said, which is the line somebody
+    searching will find. This is the next line: which setting of this machine
+    produced it, read rather than guessed, and whether it is yours to change.
+    Empty when there is nothing to add - "docker is not installed" needs no
+    footnote.
+    """
+    if fence is not BWRAP or sys.platform != "linux" or not why \
+            or "not installed" in why:
+        return ""
+    if setting_of("/proc/sys/user/max_user_namespaces") == "0":
+        return ("user namespaces are switched off on this machine "
+                "(user.max_user_namespaces = 0): an administrator's to "
+                "change, not yours")
+    if setting_of("/proc/sys/kernel/unprivileged_userns_clone") == "0":
+        return ("this kernel keeps user namespaces for root "
+                "(kernel.unprivileged_userns_clone = 0): an administrator's "
+                "to change, not yours")
+    if setting_of(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1":
+        return ("AppArmor lets only programs with a profile make a user "
+                "namespace here (kernel.apparmor_restrict_unprivileged_userns "
+                "= 1), and bwrap has none: an administrator can give it one - "
+                "Ubuntu ships `bwrap-userns-restrict` in apparmor-profiles - "
+                "and nothing in your own account can")
+    return ""
+
+
+def store_notes(fence: Fence) -> list[str]:
+    """What is worth knowing about where a rootless engine keeps its images.
+
+    Linux only, and only for an engine that maps uids itself: docker's store
+    is the daemon's, somewhere under /var, and on macOS either engine keeps
+    its store inside a virtual machine.
+    """
+    if not fence.keep_id or sys.platform != "linux":
+        return []
+    try:
+        done = subprocess.run(
+            [fence.cli, "info", "--format", "{{.Store.GraphRoot}}"],
+            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    root = (done.stdout or "").strip().splitlines()[-1:] or [""]
+    root = root[0].strip()
+    if done.returncode or not root.startswith("/"):
+        return []
+    notes = []
+    kind = filesystem_of(root)
+    if kind in NETWORK_FS:
+        notes.append(f"its images are kept on a network filesystem ({kind}, "
+                     f"{root}): it works, slowly, and says so in a warning "
+                     f"on every start")
+    try:
+        probe = root
+        while probe != "/" and not os.path.exists(probe):
+            probe = os.path.dirname(probe)
+        free = shutil.disk_usage(probe).free
+        if free < 3 * 1024 ** 3:
+            notes.append(f"{free / 1024 ** 3:.1f} GB free where its images "
+                         f"go ({root}), and the image is about 1 GB")
+    except OSError:
+        pass
+    return notes
+
+
+def try_out(fence: Fence, agent: Agent, image: str = DEFAULT_IMAGE) -> str:
+    """Start `fence` for real, once, and say what it did. Empty if it works.
+
+    The only check that counts. Everything else `sticky-chat sandbox` reports
+    is a reading of this machine - a program on the path, a daemon that
+    answers, a sysctl - and a fence can pass all of them and still not hold a
+    tab: a uid that does not map, a mount the engine will not make, a store
+    it cannot write. So this composes the very line a tab would run, around a
+    throwaway project of ours, and has the fence do the two things a tab
+    needs of it: run a program, and write a file into the project that comes
+    back owned by you.
+
+    The line is a tab's line with the terminal taken off, because there is no
+    terminal here and both engines refuse `-t` without one.
+    """
+    scratch = os.path.join(sandbox_dir(), f"try-{os.getpid()}")
+    try:
+        os.makedirs(scratch, exist_ok=True)
+        line = refence("sh -c 'id -u; : > sticky-try'", fence, scratch,
+                       agent, image)
+        make_home(line)
+        words = ["-i" if word == "-it" else word
+                 for word in shlex.split(line)]
+        try:
+            done = subprocess.run(words, capture_output=True, text=True,
+                                  timeout=120, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"it would not start: {exc}"
+        made = os.path.join(scratch, "sticky-try")
+        if done.returncode:
+            said = [line.strip() for line in (done.stderr or "").splitlines()
+                    if line.strip() and not line.startswith("WARN")]
+            return (said[-1] if said
+                    else f"it started and exited {done.returncode}")
+        if not os.path.exists(made):
+            return ("it ran, and the file it wrote into the project is not "
+                    "there: the project is not reaching the fence")
+        owner = os.stat(made).st_uid
+        if owner != os.getuid():
+            return (f"it ran, and what it wrote into the project belongs to "
+                    f"uid {owner} rather than to you")
+        return ""
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def refence(command: str, fence: Fence, project: str, agent: Agent,
             image: str = DEFAULT_IMAGE,
             extra: list[str] | None = None) -> str:
@@ -1226,10 +1481,17 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
     container's whole command line, and changing the answer at the prompt
     has to leave the agent's own arguments alone while replacing everything
     in front of them.
+
+    And where a project's grants go on: every line composed here carries
+    them, so a tab opened, moved or restarted reaches what its project was
+    let reach without any caller having to remember to say so.
     """
     inside = inner_command(command)
     if fence is OFF:
         return inside
+    # What the project has been granted, ahead of what this one command
+    # line asked for, so an argument of yours still has the last word.
+    extra = [*grant_args(fence, granted(project)), *(extra or [])]
     if fence is BWRAP:
         return bwrap_command(inside, project, agent, extra)
     return container_command(inside, project, agent, fence, image,

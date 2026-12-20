@@ -25,6 +25,7 @@ from .commands import (
     cmd_note,
     cmd_place,
     cmd_quit,
+    cmd_grant,
     cmd_refence,
     cmd_reload,
     cmd_rename,
@@ -95,6 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--sandbox-arg", metavar="ARG", action="append",
                        help="an extra argument for the fence, repeatable: "
                             "another mount, another variable")
+        p.add_argument("--allow-read", metavar="PATH", action="append",
+                       help="let a fenced agent read this too, repeatable; "
+                            "remembered for the project")
+        p.add_argument("--allow-write", metavar="PATH", action="append",
+                       help="let a fenced agent read and write this too, "
+                            "repeatable; remembered for the project")
         p.add_argument("--detach", action="store_true")
         p.add_argument("--local", action="store_true",
                        help="keep notes in <dir>/.sticky instead of ~/.sticky")
@@ -328,9 +335,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anyway", action="store_true",
                    help="move it even if the conversation cannot be carried "
                         "over, which starts a fresh one")
+    p.add_argument("--again", action="store_true",
+                   help="restart it behind the fence it is already in, to "
+                        "pick up what the project has been granted since")
     p.add_argument("--client")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_refence)
+
+    p = common(sub.add_parser(
+        "grant", help="let a project's fenced agent reach another folder"))
+    p.add_argument("path", nargs="?",
+                   help="the folder or file; none lists what is granted")
+    p.add_argument("--write", action="store_true",
+                   help="writable; read-only unless you say so")
+    p.add_argument("--revoke", action="store_true",
+                   help="take it back off the list")
+    p.add_argument("--client")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=cmd_grant)
 
     p = sub.add_parser(
         "sandbox", help="what fences an agent tab, and build what it needs")
@@ -360,6 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
 OUR_FLAGS = {"--sidebar-width": 1, "--agent-cmd": 1,
              "--agent": 1, "--socket": 1, "--sandbox": 1,
              "--sandbox-image": 1, "--sandbox-arg": 1,
+             "--allow-read": 1, "--allow-write": 1,
              "--sticky-dir": 1, "--local": 0, "--detach": 0, "--menus": 0,
              "--virtual-rows": 1, "--no-virtual-rows": 0, "--no-ask": 0}
 
