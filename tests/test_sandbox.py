@@ -1933,9 +1933,9 @@ class TestWhatAProjectHasBeenGranted:
             line = box.refence("claude --resume abc", fence, "/p",
                                sticky.CLAUDE)
             words = shlex.split(line)
-            assert f"{data}:{data}:ro" in words or \
-                words[words.index("--ro-bind", words.index("--chdir")) + 1] \
-                == data
+            assert f"{data}:{data}:ro" in words or any(
+                words[at:at + 3] == ["--ro-bind", data, data]
+                for at in range(words.index("--chdir"), len(words)))
             assert box.fenced_by(line) == fence.name
             assert box.inner_command(line) == "claude --resume abc"
         assert data not in box.refence("claude", box.DOCKER, "/q",
@@ -2793,8 +2793,24 @@ class TestAContainerGetsItsToolsFromOutsideItsHome:
         assert not os.path.exists(os.path.join(home, "bin")), \
             "nothing of sticky's is written into it"
 
-    def test_a_namespace_has_no_mounts_to_give(self, box):
-        assert box.tool_args(box.BWRAP, "claude") == []
+    def test_a_namespace_gets_them_read_only_too(self, box, sticky,
+                                                 tmp_path):
+        """Not written into the agent's home by the host: bound over it,
+        from inside, by bubblewrap."""
+        args = box.tool_args(box.BWRAP, "claude")
+        tools = box.tools_dir()
+        assert args[:3] == ["--ro-bind", tools, "/sticky"]
+        assert args[3:] == ["--ro-bind", f"{tools}/brief-bwrap.md",
+                            os.path.join(box.real_home(),
+                                         ".claude/CLAUDE.md")]
+        assert "/sticky/sticky-request /path" in open(
+            f"{tools}/brief-bwrap.md").read()
+        line = box.refence("claude", box.BWRAP, str(tmp_path), sticky.CLAUDE)
+        box.make_home(line)
+        home = box.home_of(line)
+        assert os.path.isdir(os.path.join(home, ".claude"))
+        assert not os.path.exists(os.path.join(home, "bin")), \
+            "and nothing of sticky's is written into it"
 
 
 class TestTheNetworkIsFencedToo:
@@ -2833,8 +2849,32 @@ class TestTheNetworkIsFencedToo:
         assert "HTTPS_PROXY=http://127.0.0.1:3128" in line
         assert box.inner_command(line) == "claude", "the agent's own words"
         assert len(box.net_files(key)[2]) < 100, "a socket path is short"
-        assert box.refence("claude", box.BWRAP, str(tmp_path),
-                           sticky.CLAUDE).count("sticky-net") == 0
+
+    def test_a_namespace_is_fenced_the_same_way(self, box, sticky, tmp_path):
+        """No network of its own, the same socket, the forwarder first -
+        and the marker still the last word before the agent's."""
+        box.set_net(True)
+        line = box.refence("claude --x", box.BWRAP, str(tmp_path),
+                           sticky.CLAUDE)
+        words = shlex.split(line)
+        key = box.net_key(str(tmp_path), "claude")
+        assert "--share-net" not in words and "--unshare-all" in words
+        at = words.index("--bind", words.index("--chdir"))
+        assert words[at + 1:at + 3] == [box.net_files(key)[2],
+                                        "/sticky-net.sock"]
+        assert words[words.index("--") + 1:] == [
+            "/sticky/sticky-enter-bwrap", "/usr/bin/env",
+            "STICKY_SANDBOX=bwrap", "claude", "--x"]
+        assert box.inner_command(line) == "claude --x"
+        assert box.net_of(line) == key
+        assert "GIT_CONFIG_SYSTEM /sticky/gitconfig" in line
+        assert "HTTPS_PROXY http://127.0.0.1:3128" in line
+        script = open(f"{box.tools_dir()}/sticky-enter-bwrap").read()
+        assert "/sticky/sticky-netfwd /sticky-net.sock 3128" in script
+        box.set_net(False)
+        open_line = box.refence("claude", box.BWRAP, str(tmp_path),
+                                sticky.CLAUDE)
+        assert "--share-net" in open_line and "sticky-enter" not in open_line
 
     def test_each_agent_starts_with_its_own_service_and_no_other(
             self, box, sticky, tmp_path):

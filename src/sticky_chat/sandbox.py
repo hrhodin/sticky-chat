@@ -1062,7 +1062,8 @@ def real_home() -> str:
 
 
 def bwrap_command(command: str, project: str, agent: Agent,
-                  extra: list[str] | None = None) -> str:
+                  extra: list[str] | None = None,
+                  share_net: bool = True, enter: str = "") -> str:
     """`command`, to be run in a namespace that can reach `project`.
 
     Untested, and this is the docstring that says so. Every word of it comes
@@ -1161,9 +1162,10 @@ def bwrap_command(command: str, project: str, agent: Agent,
     with no image after it.
 
     What this does not fence, in one place, because a fence that oversells
-    itself is worse than none. The network is shared and reaches everything
-    yours does, so a hostile repository can still send out whatever it can
-    read - the same caveat the container carries. /usr and /etc are the
+    itself is worse than none. With `share_net` the network is the host's
+    and reaches everything yours does, so a hostile repository can still
+    send out whatever it can read; `refence` passes it off when the network
+    is fenced, which is the default. /usr and /etc are the
     host's: read-only, but readable. The process runs as you, with your uid
     and your kernel, so the fence is a mount namespace and nothing besides -
     a file it can reach, it reaches as you, and a kernel bug is a kernel
@@ -1175,7 +1177,11 @@ def bwrap_command(command: str, project: str, agent: Agent,
     """
     home, here = agent_home(agent.name), os.path.abspath(project)
     mine = real_home()
-    args = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent"]
+    # Without `--share-net` the namespace has a loopback and nothing else:
+    # the fenced network, where the only way out is the socket `net_args`
+    # binds in and the forwarder `enter` starts ahead of the agent.
+    args = ["bwrap", "--unshare-all",
+            *(["--share-net"] if share_net else []), "--die-with-parent"]
     for path in MUST_BIND:
         args += ["--ro-bind", path, path]
     for path in MAY_BIND:
@@ -1191,7 +1197,10 @@ def bwrap_command(command: str, project: str, agent: Agent,
     args += list(extra or [])
     # `--` ends bwrap's arguments and the marker is the word after it, so
     # `split_command` counts the marker and nothing more: `Fence.follows`.
-    args += ["--", ENV_PROGRAM, f"{FENCE_ENV}={BWRAP.name}"]
+    # Anything run first goes before the marker, never after it: the
+    # marker stays the last word ahead of the agent's own.
+    args += ["--", *([enter] if enter else []),
+             ENV_PROGRAM, f"{FENCE_ENV}={BWRAP.name}"]
     return " ".join([*(shell_quote(word) for word in args), command])
 
 
@@ -1696,6 +1705,7 @@ BRIEF = brief("~/bin/sticky-request")
 # the agent's home, mounted read-only from files only the host writes. The
 # second is the path Claude Code reads a machine-wide note from, before the
 # user's own and whether or not the user's exists.
+BWRAP_TOOLS = "/sticky"
 TOOL_SCRIPT = "/usr/local/bin/sticky-request"
 TOOL_BRIEF = "/etc/claude-code/CLAUDE.md"
 
@@ -1721,14 +1731,16 @@ def tool_args(fence: Fence, agent_name: str) -> list[str]:
     Codex has no machine-wide place for a note, so its note is mounted over
     the file in its home; `make_home` makes the directory for it.
     """
-    if not fence.cli:
+    if fence is not BWRAP and not fence.cli:
         return []
     tools = tools_dir()
     try:
         os.makedirs(tools, exist_ok=True)
         for name, text, mode in (
                 ("sticky-request", REQUEST_SCRIPT, 0o755),
-                ("brief.md", brief("sticky-request"), 0o644)):
+                ("brief.md", brief("sticky-request"), 0o644),
+                ("brief-bwrap.md", brief(f"{BWRAP_TOOLS}/sticky-request"),
+                 0o644)):
             path = os.path.join(tools, name)
             try:
                 with open(path, encoding="utf-8") as fh:
@@ -1742,6 +1754,17 @@ def tool_args(fence: Fence, agent_name: str) -> list[str]:
                 os.replace(path + ".new", path)
     except OSError:
         return []
+    if fence is BWRAP:
+        # A namespace's /usr and /etc are the host's, read-only, with no
+        # place to mount a file that is not already there. So the tools are
+        # a directory of their own at the top of the new root, and the note
+        # is bound over the file in the agent's home - by bubblewrap, from
+        # inside, so nothing out here writes into that home.
+        args = ["--ro-bind", tools, BWRAP_TOOLS]
+        if agent_name in BRIEF_FILES:
+            args += ["--ro-bind", f"{tools}/brief-bwrap.md",
+                     os.path.join(real_home(), BRIEF_FILES[agent_name])]
+        return args
     ro = ":ro,z" if relabel() else ":ro"
     args = ["-v", f"{tools}/sticky-request:{TOOL_SCRIPT}{ro}"]
     if agent_name == "claude":
@@ -1900,19 +1923,27 @@ AGENT_HOSTS = {
 
 # Started before the agent in a container whose network is fenced: the
 # forwarder, and a moment for it to be listening.
-ENTER_SCRIPT = f"""\
+def enter_script(sock: str, forward: str) -> str:
+    """What runs ahead of the agent where the network is fenced: the
+    forwarder, and a moment for it to be listening."""
+    port = netgate.FORWARDER_PORT
+    return f"""\
 #!/bin/sh
 # Written by sticky-chat. Turns the socket to the host's gate into a proxy
-# on 127.0.0.1:{netgate.FORWARDER_PORT}, then runs the tab's command.
-if [ -S {NET_SOCK} ]; then
-  python3 {NET_FWD} {NET_SOCK} {netgate.FORWARDER_PORT} >/dev/null 2>&1 &
+# on 127.0.0.1:{port}, then runs the tab's command.
+if [ -S {sock} ]; then
+  python3 {forward} {sock} {port} >/dev/null 2>&1 &
   n=0
-  while [ $n -lt 40 ] && ! python3 -c "import socket; socket.create_connection(('127.0.0.1', {netgate.FORWARDER_PORT}), 1)" 2>/dev/null; do
+  while [ $n -lt 40 ] && ! python3 -c "import socket; socket.create_connection(('127.0.0.1', {port}), 1)" 2>/dev/null; do
     n=$((n + 1)); sleep 0.1
   done
 fi
 exec "$@"
 """
+
+
+ENTER_SCRIPT = enter_script(NET_SOCK, NET_FWD)
+BWRAP_SOCK = BWRAP_TOOLS + "-net.sock"
 
 
 def net_file() -> str:
@@ -1977,11 +2008,12 @@ def net_of(command: str) -> str:
     except ValueError:
         return ""
     for word in words:
-        host, colon, rest = word.partition(":")
-        if colon and rest.split(":")[0] == NET_SOCK:
-            name = os.path.basename(host)
-            if name.endswith(".sock") and os.path.dirname(host) == socket_dir():
-                return name[:-len(".sock")]
+        # `-v sock:/run/...` for a container, `--bind sock /...` for a
+        # namespace: either way a socket of ours, named for its gate.
+        host = word.partition(":")[0]
+        name = os.path.basename(host)
+        if name.endswith(".sock") and os.path.dirname(host) == socket_dir():
+            return name[:-len(".sock")]
     return ""
 
 
@@ -2013,7 +2045,7 @@ def net_args(fence: Fence, project: str, agent_name: str) -> list[str]:
     A list that does not exist yet is started with what this agent needs to
     reach its own service, and nothing else.
     """
-    if not fence.cli or not net_on():
+    if (fence is not BWRAP and not fence.cli) or not net_on():
         return []
     key = net_key(project, agent_name)
     allow, _, sock = net_files(key)
@@ -2023,11 +2055,24 @@ def net_args(fence: Fence, project: str, agent_name: str) -> list[str]:
             netgate.save_allowlist(allow, {
                 "hosts": list(AGENT_HOSTS.get(agent_name, [])), "repos": []})
         enter = _write_tool("sticky-enter", ENTER_SCRIPT, 0o755)
+        _write_tool("sticky-enter-bwrap", enter_script(
+            BWRAP_SOCK, f"{BWRAP_TOOLS}/sticky-netfwd"), 0o755)
         forward = _write_tool("sticky-netfwd", netgate.FORWARDER_SCRIPT)
         gitconf = _write_tool("gitconfig", netgate.git_config(
             port=netgate.FORWARDER_PORT))
     except OSError:
         return []
+    if fence is BWRAP:
+        # The same gate through the same socket. The tools directory is
+        # already bound (`tool_args`); git is pointed at the relay by
+        # naming the file it reads as the system's, since /etc is the
+        # host's and cannot be given one. `refence` takes the network away
+        # and puts the forwarder ahead of the agent when this is not empty.
+        args = ["--bind", sock, BWRAP_SOCK,
+                "--setenv", "GIT_CONFIG_SYSTEM", f"{BWRAP_TOOLS}/gitconfig"]
+        for name, value in netgate.proxy_env().items():
+            args += ["--setenv", name, value]
+        return args
     ro, label = (":ro,z", ":z") if relabel() else (":ro", "")
     args = ["--network", "none", "--entrypoint", NET_ENTER,
             "-v", f"{sock}:{NET_SOCK}{label}",
@@ -2816,11 +2861,13 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
         return inside
     # What the project has been granted, ahead of what this one command
     # line asked for, so an argument of yours still has the last word.
-    extra = [*gpu_args(fence), *tool_args(fence, agent.name),
-             *net_args(fence, project, agent.name),
+    net = net_args(fence, project, agent.name)
+    extra = [*gpu_args(fence), *tool_args(fence, agent.name), *net,
              *grant_args(fence, granted_rows(project)), *(extra or [])]
     if fence is BWRAP:
-        return bwrap_command(inside, project, agent, extra)
+        return bwrap_command(
+            inside, project, agent, extra, share_net=not net,
+            enter=f"{BWRAP_TOOLS}/sticky-enter-bwrap" if net else "")
     return container_command(inside, project, agent, fence, image,
                              extra)
 
@@ -2844,15 +2891,14 @@ def make_home(command: str) -> None:
         problem = ensure_gate(command)
         if problem:
             print(f"sticky: {problem}", file=sys.stderr)
-        if fenced_by(command) == BWRAP.name:
-            equip_home(home)
-            return
-        # A container's note for an agent that reads it from its home is
-        # mounted over a file there, and the engine would make the directory
-        # for it as root. Made here instead, and not through a link.
+        # A note for an agent that reads it from its home is mounted over a
+        # file there, and a container engine would make the directory for it
+        # as root. Made here instead, and not through a link. Claude Code in
+        # a container needs none: its note is under /etc.
         name = BRIEF_FILES.get(os.path.basename(home.rstrip("/")), "")
         folder = os.path.join(home, os.path.dirname(name))
-        if name and not name.startswith(".claude/") \
+        if name and (fenced_by(command) == BWRAP.name
+                     or not name.startswith(".claude/")) \
                 and stays_in(home, folder):
             try:
                 os.makedirs(folder, exist_ok=True)

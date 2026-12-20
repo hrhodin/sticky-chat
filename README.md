@@ -1069,6 +1069,12 @@ again; tabs already open keep what they have):
   host nobody thought to ask for is one tick away. A network change takes
   effect at once and restarts nothing.
 
+A `bwrap` tab is fenced the same way: no network of its own, the same
+socket and gate, the same list and screen. Its tools are bound read-only
+at `/sticky`, and the note over the file in the agent's home, so there too
+the host writes nothing into that home. None of this has been run on a
+machine where bubblewrap works; `bwrap` stays unproven.
+
 The image has to have `python3` (a current one does; `sticky-chat sandbox
 --build` if not). What it does not do: it sees host names, not URLs, so an
 allowed host that serves many sites serves all of them; and it is a list of
