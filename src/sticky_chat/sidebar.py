@@ -506,10 +506,11 @@ def ask_line(waiting: list[dict]) -> str:
     """
     if not waiting:
         return ""
-    first = waiting[0]
-    more = f" (+{len(waiting) - 1})" if len(waiting) > 1 else ""
-    return (f"C-g G: allow {'writing' if first['write'] else 'reading'} "
-            f"{first['path']}?{more}")
+    items = [item for request in waiting for item in request["items"]]
+    if len(items) == 1:
+        path, write = items[0]
+        return f"C-g G: allow {'writing' if write else 'reading'} {path}?"
+    return f"C-g G: the agent asks for {len(items)} paths"
 
 
 def auto_line(auto: int) -> str:

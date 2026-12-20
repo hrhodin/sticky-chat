@@ -218,7 +218,7 @@ from .sandbox import (
     granted,
     home_of,
     host_base,
-    links_out,
+    linked_places,
     image_built,
     inner_command,
     make_home,

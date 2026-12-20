@@ -65,6 +65,7 @@ from .sandbox import (
     ensure_image,
     fence_choices,
     fence_named,
+    asked_for,
     fenced_by,
     gpu_args,
     gpu_devices,
@@ -72,7 +73,7 @@ from .sandbox import (
     granted,
     home_of,
     image_built,
-    links_out,
+    linked_places,
     inner_command,
     make_home,
     one_uid,
@@ -3094,8 +3095,83 @@ def cmd_auto(args) -> int:
     return 0
 
 
+def grant_plan(items: list[tuple[str, bool]]) -> dict:
+    """Everything an answer would let in, worked out before it is asked.
+
+    For each path: where it really is, when that is somewhere else, and the
+    places the links inside it lead. This is what the person answering is
+    shown, so it is found first - a yes to a path whose links nobody had
+    looked at is a yes to something unread.
+    """
+    rows, places, cut = [], {}, False
+    for path, write in items:
+        where = os.path.abspath(os.path.expanduser(path))
+        real = os.path.realpath(where)
+        rows.append({"path": where, "write": write,
+                     "real": real if real != where else "",
+                     "missing": not os.path.exists(where)})
+        found, short = linked_places(where)
+        cut = cut or short
+        for place in found:
+            places[place] = places.get(place, False) or write
+    taken = [row["path"] for row in rows] + [r["real"] for r in rows if r["real"]]
+    linked = [(place, write) for place, write in sorted(places.items())
+              if not any(place == t or place.startswith(t.rstrip("/") + "/")
+                         for t in taken)]
+    return {"rows": rows, "linked": linked, "cut": cut}
+
+
+def plan_lines(plan: dict, everything: bool = False) -> list[str]:
+    """The plan, as it is shown: one row per path, what it really is under
+    it, then where its links lead - all of them if asked, the first few and
+    a count otherwise."""
+    lines = []
+    for row in plan["rows"]:
+        mode = "read+write" if row["write"] else "read      "
+        gone = "   (not there)" if row["missing"] else ""
+        lines.append(f"  {mode}  {row['path']}{gone}")
+        if row["real"]:
+            lines.append(f"  {'':<10}  = {row['real']}")
+    linked = plan["linked"]
+    if linked:
+        lines.append("")
+        lines.append(f"  links inside lead to {len(linked)} other "
+                     f"place{'s' if len(linked) != 1 else ''}"
+                     + (" (the search was cut short; there may be more)"
+                        if plan["cut"] else "") + ":")
+        shown = linked if everything else linked[:LINKS_SHOWN]
+        for place, write in shown:
+            lines.append(f"  {'read+write' if write else 'read      '}  "
+                         f"{place}")
+        if len(linked) > len(shown):
+            lines.append(f"  {'':<10}  ... and {len(linked) - len(shown)} "
+                         f"more (m shows them all)")
+    return lines
+
+
+# How many linked places the review lists before it says "and N more".
+LINKS_SHOWN = 8
+
+
+def apply_plan(project: str, plan: dict, answer: str) -> tuple[list, str]:
+    """Write down what was allowed. What went on the list, and any problem.
+
+    `y` is the paths that were asked for, `a` those and every place their
+    links lead, `r` the paths read-only whatever was asked.
+    """
+    rows = [(row["path"], row["write"] and answer != "r")
+            for row in plan["rows"] if not row["missing"]]
+    if answer == "a":
+        rows += plan["linked"]
+    for path, write in rows:
+        problem = grant(project, path, write)
+        if problem:
+            return rows, problem
+    return rows, ""
+
+
 def cmd_grant(args) -> int:
-    """Let a project's fenced agent reach one more folder, now.
+    """Let a project's fenced agent reach more of the host, now.
 
     A fence holds the project and nothing else, and what an agent turns out
     to need is found out halfway through: the dataset on the shared drive,
@@ -3104,16 +3180,21 @@ def cmd_grant(args) -> int:
     it starts - so the nearest honest thing is this: the path goes on the
     project's list, and the tab you are in is restarted behind the same
     fence with the list applied. Same window, same notes, same conversation,
-    resumed; a turn in flight is interrupted, exactly as `C-g B` does.
+    resumed; what the agent had running in there is stopped, exactly as
+    `C-g B` does, and the review says so before it asks.
 
-    Read-only unless `--write` says otherwise, because the common case is
-    data and the expensive mistake is the other one. With no path it says
-    what the project holds. `--revoke` takes one back, and restarts the tab
-    the same way - a grant that stayed mounted until the next restart would
-    be a revoke that had not happened.
+    Three ways in. A path on the command line is granted - read-only unless
+    `--write`, with the places its links lead as well under `--links`. `C-g
+    G` (`--ask`) opens the review in a floating pane: what the agent asked
+    for with `sticky-request`, or a path you type, shown with where each
+    really is and where its links lead, and answered y, a, r or n.
+    `--approve` is that answer given without the pane, for a script.
 
-    A tab that is not fenced has nothing to restart: the path is written
-    down for the day one is, and said so.
+    With no path it says what the project holds, and `--revoke` takes one
+    back and restarts the tab the same way - a grant that stayed mounted
+    until the next restart would be a revoke that had not happened. A tab
+    that is not fenced has nothing to restart: the path is written down for
+    the day one is, and said so.
     """
     tm = Tmux(args.socket) if args.socket else None
     pane = (claude_pane(tm, args.pane) or args.pane) if tm else None
@@ -3122,6 +3203,10 @@ def cmd_grant(args) -> int:
     project = (resolve_project(tm, pane, args.project) if tm
                else os.path.abspath(args.project or os.getcwd()))
     client = getattr(args, "client", None)
+    agent = agent_of(tm, pane) if tm and pane else None
+    command = launched_as(tm, pane, agent) if agent else ""
+    fence = fenced_by(command) if command else ""
+    fenced = bool(fence) and fence != OFF.name
 
     def say(message: str) -> None:
         if tm:
@@ -3129,69 +3214,78 @@ def cmd_grant(args) -> int:
         else:
             print(f"sticky: {message}", file=sys.stderr)
 
-    home = ""
-    if tm and pane:
-        home = (tm.option(pane, "@sticky_home")
-                or home_of(launched_as(tm, pane, agent_of(tm, pane))))
-    asked = requests_for(home, project)
-    # How a prompt's answer comes back here. The pane, the socket and the
-    # client are left for tmux to fill in when it runs the line, as the key
-    # bindings do, and not written out: a prompt's template gives `%1` a
-    # meaning of its own, and a pane id is a percent sign and a number.
-    again = (f"{shell_quote(self_path())} grant --socket '#{{socket_path}}' "
-             f"--pane '#{{pane_id}}' --client '#{{client_name}}'")
-
-    if getattr(args, "ask", False):
-        # The key. With a request waiting it is one keypress to answer it;
-        # with none it asks for a path, as it always did. Both prompts are
-        # tmux's own, on the client the key was pressed at, and both come
-        # back here as a command - `%%%` is what was typed, with anything
-        # the shell would mind escaped.
-        if not tm or not pane:
-            return 1
-        target = ["-t", client] if client else []
-        if asked:
-            first = asked[0]
-            what = "write to" if first["write"] else "read"
-            keys = ("y allow, r read only, n refuse" if first["write"]
-                    else "y allow, n refuse")
-            why = f" ({first['why']})" if first["why"] else ""
-            tm.ok("command-prompt", *target, "-1", "-p",
-                  f"{agent_of(tm, pane).short} asks to {what} "
-                  f"{first['path']}{why}: {keys}",
-                  "run-shell -b " + shell_quote(
-                      f'{again} --answer "%%%" --request '
-                      f"{shell_quote(first['file'])}"))
-        else:
-            tm.ok("command-prompt", *target, "-p",
-                  "let this tab's agent read (path):",
-                  "run-shell -b " + shell_quote(f'{again} --typed "%%%"'))
+    def restart(done: str) -> int:
+        """Put the list on the tab, or say why there is nothing to do."""
+        if not fenced:
+            say(done + (" - this tab is not fenced, so nothing restarts"
+                        if pane else
+                        " - fenced tabs opened from now on have it"))
+            return 0
+        # The move `C-g B` makes, to the fence the tab is already behind.
+        # Handed to tmux rather than done here: this may be running in a
+        # floating pane that closes the moment it is clicked away from, and
+        # a restart cut off halfway is a tab with no agent in it.
+        again = [self_path(), "refence", "--sandbox", fence, "--again",
+                 "--socket", tm.socket, "--pane", pane, "--project", project]
+        if client:
+            again += ["--client", client]
+        tm.ok("run-shell", "-b", " ".join(shell_quote(w) for w in again))
         return 0
 
-    answer = (getattr(args, "answer", None) or "").strip().lower()
-    if answer:
-        waiting = [r for r in asked if r["file"] == args.request]
-        if not waiting:
-            say("that request is no longer waiting")
+    if getattr(args, "ask", False):
+        # The key: the review, in the floating pane every other prompt of
+        # sticky's uses.
+        if not tm or not pane:
             return 1
-        request = waiting[0]
-        if answer == "n":
+        review = [self_path(), "grant", "--review", "--socket", tm.socket,
+                  "--pane", pane, "--project", project]
+        if client:
+            review += ["--client", client]
+        try:
+            open_prompt(tm, review, pane, "60%")
+        except RuntimeError as exc:
+            say(f"could not open the prompt: {exc}")
+        return 0
+
+    home = ((tm.option(pane, "@sticky_home") or home_of(command))
+            if tm and pane else "")
+    waiting = requests_for(home, project)
+    approve = (getattr(args, "approve", None) or "").strip().lower()
+
+    if getattr(args, "review", False) or approve:
+        items, why = asked_for(waiting), "; ".join(
+            dict.fromkeys(r["why"] for r in waiting if r["why"]))
+        who = agent.short if agent else "the agent"
+        if getattr(args, "review", False) and not items:
+            print(f"\n  Nothing has been asked for. Let {who} read which "
+                  f"path?  (Esc cancels)\n")
+            outcome, typed = prompt_line("  path> ", "",
+                                         complete=complete_path)
+            if outcome != "save" or not typed.strip():
+                return 0
+            items = [(typed.strip(), False)]
+        if not items:
+            say("nothing is waiting to be answered")
+            return 1
+        plan = grant_plan(items)
+        answer = approve
+        if not answer:
+            answer = ask_review(plan, who, why, fenced)
+        if answer not in ("y", "a", "r"):
+            if answer == "n":
+                for request in waiting:
+                    settle(request)
+                say("refused: nothing was granted")
+            return 0
+        rows, problem = apply_plan(project, plan, answer)
+        if problem:
+            say(problem)
+            return 1
+        for request in waiting:
             settle(request)
-            say(f"refused: {request['path']} stays out of reach")
-            return 0
-        if answer not in ("y", "r"):
-            say("left waiting: y allows, n refuses")
-            return 0
-        settle(request)
-        args.path = request["path"]
-        args.write = request["write"] and answer == "y"
-        args.revoke = False
-    elif getattr(args, "typed", None) is not None:
-        # What was typed at the key's own prompt. Empty is Enter on an empty
-        # line, which is a change of mind and not a request for a listing.
-        if not args.typed.strip():
-            return 0
-        args.path = args.typed
+        return restart(f"{project} may now reach " + ", ".join(
+            f"{path} ({'read+write' if write else 'read'})"
+            for path, write in rows))
 
     path = (args.path or "").strip()
     if not path:
@@ -3205,40 +3299,76 @@ def cmd_grant(args) -> int:
         if not revoke(project, path):
             say(f"{path} was not granted to {project}")
             return 1
-        done = f"{path} is taken back"
-    else:
-        problem = grant(project, path, args.write)
-        if problem:
-            say(problem)
-            return 1
-        where = os.path.abspath(os.path.expanduser(path))
-        done = (f"{project} may now "
-                f"{'read and write' if args.write else 'read'} {where}")
-        real = os.path.realpath(where)
-        if real != where:
-            done += f" (and {real}, which is where it really is)"
-        out = links_out(where)
-        if out:
-            # Said, not followed: see `links_out`.
-            done += (f"; {len(out)} link{'s' if len(out) > 1 else ''} in it "
-                     f"lead{'' if len(out) > 1 else 's'} elsewhere and "
-                     f"{'are' if len(out) > 1 else 'is'} not included: "
-                     + ", ".join(out[:3]) + (" ..." if len(out) > 3 else ""))
-            if not tm:
-                print("\n".join(f"  not included: {row}" for row in out))
-    fence = fenced_by(launched_as(tm, pane, agent_of(tm, pane))) \
-        if tm and pane else ""
-    if not fence or fence == OFF.name:
-        say(done + (" - this tab is not fenced, so nothing restarts"
-                    if pane else " - fenced tabs opened from now on have it"))
-        return 0
-    # The move `C-g B` makes, to the fence the tab is already behind: it
-    # checks the fence, carries the conversation and respawns the pane, and
-    # composing the line again is what puts the list on it.
-    return cmd_refence(argparse.Namespace(
-        socket=args.socket, pane=pane, project=project, client=client,
-        sandbox=fence, again=True, anyway=False, sandbox_image=None,
-        sandbox_arg=None, quiet=getattr(args, "quiet", False), store=None))
+        return restart(f"{path} is taken back")
+    plan = grant_plan([(path, args.write)])
+    if plan["rows"][0]["missing"]:
+        say(f"no such path: {plan['rows'][0]['path']}")
+        return 1
+    rows, problem = apply_plan(
+        project, plan, "a" if getattr(args, "links", False) else "y")
+    if problem:
+        say(problem)
+        return 1
+    if not tm:
+        print("\n".join(plan_lines(plan, everything=True)))
+    left = "" if getattr(args, "links", False) or not plan["linked"] else (
+        f"; links in it lead to {len(plan['linked'])} other "
+        f"place{'s' if len(plan['linked']) != 1 else ''}, not included "
+        f"(--links includes them)")
+    return restart(f"{project} may now reach " + ", ".join(
+        f"{where} ({'read+write' if write else 'read'})"
+        for where, write in rows) + left)
+
+
+def ask_review(plan: dict, who: str, why: str, fenced: bool) -> str:
+    """Show the plan and take one answer: y, a, r, n, or "" for later.
+
+    Everything an answer would let in is on screen before the question, and
+    what the answer costs is said above the keys: a yes restarts the tab,
+    and that stops whatever the agent had running in it. A typed letter and
+    Enter rather than a bare keypress, because this is the one prompt where
+    a stray key would open a disk.
+    """
+    everything = False
+    writes = any(row["write"] for row in plan["rows"])
+    while True:
+        print("\033[2J\033[H", end="")
+        print(f"\n  {BOLD}{who} asks for access{RESET}"
+              + (f"  {DIM}({why}){RESET}" if why else "") + "\n")
+        print("\n".join(plan_lines(plan, everything)))
+        print()
+        if fenced:
+            for line in wrap("Allowing restarts this tab. The conversation "
+                             "resumes, but everything the agent started in "
+                             "it is stopped: running jobs, watchers, "
+                             "scheduled checks.",
+                             max(40, terminal_width() - 4), 4):
+                print(f"  {COL_PENDING}{line}{RESET}")
+            print()
+        count = len(plan["rows"])
+        print(f"  y  allow the {count} path{'s' if count != 1 else ''} "
+              f"listed first")
+        if plan["linked"]:
+            print(f"  a  allow them and the {len(plan['linked'])} linked "
+                  f"place{'s' if len(plan['linked']) != 1 else ''}")
+        if writes:
+            print("  r  allow, but read-only")
+        print("  n  refuse")
+        if len(plan["linked"]) > LINKS_SHOWN and not everything:
+            print("  m  show every linked place")
+        print(f"  {DIM}Enter alone decides later{RESET}\n")
+        try:
+            answer = input("  answer> ").strip().lower()[:1]
+        except (EOFError, KeyboardInterrupt):
+            return ""
+        if answer == "m":
+            everything = True
+            continue
+        if answer == "a" and not plan["linked"]:
+            answer = "y"
+        if answer == "r" and not writes:
+            answer = "y"
+        return answer
 
 
 def cmd_sandbox(args) -> int:

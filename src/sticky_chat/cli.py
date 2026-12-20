@@ -354,9 +354,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ask", action="store_true",
                    help="answer what the agent has asked for, or ask for a "
                         "path; what C-g G runs")
-    p.add_argument("--answer", help=argparse.SUPPRESS)
-    p.add_argument("--request", help=argparse.SUPPRESS)
-    p.add_argument("--typed", help=argparse.SUPPRESS)
+    p.add_argument("--links", action="store_true",
+                   help="also grant the places that links inside the path "
+                        "lead to")
+    p.add_argument("--approve", metavar="y|a|r|n",
+                   help="answer what the agent asked for without the "
+                        "prompt: yes, all (links too), read-only, no")
+    p.add_argument("--review", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--client")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_grant)

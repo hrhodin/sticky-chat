@@ -1524,16 +1524,18 @@ writable, revoked, absent.
 
 **Requests.** `equip_home` (from `make_home`) writes `bin/sticky-request`
 and a marked block in the agent's instructions file into the fenced home.
-The script drops `cwd / mode / path / why` in `<home>/.sticky-requests/`;
-`requests_for(home, project)` reads the ones made under a project; the
-sidebar asks every `ASK_EVERY` seconds and `ask_line` takes the row a clock
-would have. `grant --ask` (the key) puts up tmux's `command-prompt -1` when
-one is waiting, `--answer`/`--request` is what comes back, and from there it
-is an ordinary grant. The template leaves `#{pane_id}` for tmux to fill in,
-because `%1` in a prompt template is the first answer. Live against docker:
-asked from inside, answered, mounted. The prompt itself has only been parsed
-by tmux, not pressed. `with_targets` adds a grant's realpath; `links_out`
-reports links one level in.
+The script takes any number of paths (`--write`/`--read` switch the mode for
+those after, `--why` the rest) and drops `cwd / why / mode<TAB>path...` in
+`<home>/.sticky-requests/`; `requests_for(home, project)` reads the ones made
+under a project and `asked_for` merges them. The sidebar asks every
+`ASK_EVERY` seconds and `ask_line` takes the row a clock would have.
+`grant --ask` (the key) opens `grant --review` in the floating prompt pane:
+`grant_plan` resolves each path's realpath and `linked_places` (a bounded
+walk, collapsed to mountable places), `ask_review` prints it with the
+restart warning and reads y/a/r/n, `apply_plan` writes the grants, and the
+restart is handed to tmux as `refence --again` so a prompt pane that closes
+cannot cut it off. Live against docker: asked from inside, approved with
+`--approve y`, mounted. The review pane itself has not been opened by a key.
 
 **Whether a fence works.** `try_out` runs a tab's own line with `-it` made
 `-i` around a scratch project and wants a file back owned by you;

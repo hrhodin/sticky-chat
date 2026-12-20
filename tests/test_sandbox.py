@@ -973,17 +973,16 @@ def test_an_agent_asks_from_inside_and_one_key_answers(
         first = wait_for(lambda: boxes() - before)
         assert first
         home = tmux("show-options", "-pqv", "-t", pane, "@sticky_home").strip()
-        said = shows(f"~/bin/sticky-request {data} for the test", "C-g G",
-                     "No such file")
-        assert "C-g G" in said, said
+        said = shows(f"~/bin/sticky-request {data} --why for the test",
+                     "Asked.", "No such file")
+        assert "Asked." in said, said
         waiting = wait_for(lambda: os.listdir(
             os.path.join(home, ".sticky-requests"))
             if os.path.isdir(os.path.join(home, ".sticky-requests")) else [])
         assert len(waiting) == 1
         request = os.path.join(home, ".sticky-requests", waiting[0])
 
-        run_sticky("grant", "--pane", pane, "--answer", "y",
-                   "--request", request)
+        run_sticky("grant", "--pane", pane, "--approve", "y")
         assert wait_for(lambda: boxes() - before - first), "restarted"
         assert "from outside" in shows(f"cat {data}/seen.txt",
                                        "from outside", "No such file")
@@ -2203,14 +2202,17 @@ class TestAFencedAgentAsksForMore:
         home.mkdir(), (project / "sub").mkdir(parents=True)
         box.equip_home(str(home))
         done = subprocess.run(
-            ["sh", str(home / "bin" / "sticky-request"), "--write",
-             "/vol/data", "the", "dataset"],
+            ["sh", str(home / "bin" / "sticky-request"), "/vol/in",
+             "--write", "/vol/out", "/vol/log", "--read", "/vol/ref",
+             "--why", "the", "dataset"],
             cwd=project / "sub", env={**os.environ, "HOME": str(home)},
             capture_output=True, text=True)
         assert done.returncode == 0 and "C-g G" in done.stdout
         [request] = box.requests_for(str(home), str(project))
-        assert (request["path"], request["write"], request["why"]) == \
-            ("/vol/data", True, "the dataset")
+        assert request["why"] == "the dataset"
+        assert request["items"] == [("/vol/in", False), ("/vol/out", True),
+                                    ("/vol/log", True), ("/vol/ref", False)], \
+            "one command, every path, each with its own permission"
         assert box.requests_for(str(home), str(tmp_path / "other")) == [], \
             "a home is shared; a tab answers for its own project"
         box.settle(request)
@@ -2230,11 +2232,11 @@ class TestAFencedAgentAsksForMore:
     def test_the_sidebar_leads_with_the_key(self, sticky):
         from sticky_chat.sidebar import ask_line
         assert ask_line([]) == ""
-        assert ask_line([{"path": "/vol/data", "write": False}]) == \
+        assert ask_line([{"items": [("/vol/data", False)]}]) == \
             "C-g G: allow reading /vol/data?"
-        assert ask_line([{"path": "/a", "write": True},
-                         {"path": "/b", "write": False}]) == \
-            "C-g G: allow writing /a? (+1)"
+        assert ask_line([{"items": [("/a", True), ("/b", False)]},
+                         {"items": [("/c", False)]}]) == \
+            "C-g G: the agent asks for 3 paths"
 
 
 class TestAGrantFollowsALink:
@@ -2253,21 +2255,105 @@ class TestAGrantFollowsALink:
         assert box.grant_args(box.BWRAP, [(real, True)]) == \
             ["--bind", real, real], "and a path that is itself goes in once"
 
-    def test_links_inside_are_said_and_not_followed(self, box, tmp_path):
+    def test_links_inside_are_found_at_any_depth(self, box, tmp_path):
+        """The places, not the links: a directory that many links point
+        into is one row, and what a grant already reaches is none."""
         base = os.path.realpath(tmp_path)
-        os.makedirs(f"{base}/granted/sub"), os.makedirs(f"{base}/elsewhere")
-        os.symlink(f"{base}/elsewhere", f"{base}/granted/out")
-        os.symlink(f"{base}/granted/sub", f"{base}/granted/in")
+        os.makedirs(f"{base}/granted/deep/er"), os.makedirs(f"{base}/else")
+        os.makedirs(f"{base}/store"), os.makedirs(f"{base}/one")
+        os.symlink(f"{base}/else", f"{base}/granted/deep/er/out")
+        os.symlink(f"{base}/granted/deep", f"{base}/granted/in")
         os.symlink("/usr/bin", f"{base}/granted/system")
-        assert box.links_out(f"{base}/granted") == \
-            [f"out -> {base}/elsewhere"]
+        open(f"{base}/one/file", "w").close()
+        os.symlink(f"{base}/one/file", f"{base}/granted/single")
+        for n in range(7):
+            open(f"{base}/store/{n}", "w").close()
+            os.symlink(f"{base}/store/{n}", f"{base}/granted/deep/{n}")
+        places, cut = box.linked_places(f"{base}/granted")
+        assert places == [f"{base}/else", f"{base}/one/file",
+                          f"{base}/store"]
+        assert cut is False
+
+    def test_a_look_that_runs_out_says_so(self, box, tmp_path):
+        base = os.path.realpath(tmp_path)
+        for n in range(20):
+            open(f"{base}/{n}", "w").close()
+        assert box.linked_places(base, limit=5) == ([], True)
 
 
-class TestTheKeyThatAnswers:
+class TestTheReview:
+    """What `C-g G` shows: everything an answer would let in, found before
+    it is asked, and what each answer does with it."""
 
-    def ask(self, sticky, monkeypatch, home):
+    @pytest.fixture
+    def tree(self, tmp_path):
+        base = os.path.realpath(tmp_path)
+        os.makedirs(f"{base}/nvme/env"), os.makedirs(f"{base}/default")
+        os.makedirs(f"{base}/weights"), os.makedirs(f"{base}/runs")
+        os.symlink(f"{base}/nvme/env", f"{base}/default/env")
+        os.symlink(f"{base}/weights", f"{base}/nvme/env/w")
+        return base
+
+    def test_the_plan_names_the_real_place_and_where_links_lead(self, sticky,
+                                                                tree):
+        cmds = sticky.commands
+        plan = cmds.grant_plan([(f"{tree}/default/env", False),
+                                (f"{tree}/runs", True),
+                                (f"{tree}/gone", False)])
+        assert plan["rows"][0]["real"] == f"{tree}/nvme/env"
+        assert plan["rows"][2]["missing"] is True
+        assert plan["linked"] == [(f"{tree}/weights", False)]
+        text = "\n".join(cmds.plan_lines(plan))
+        assert f"= {tree}/nvme/env" in text
+        assert "links inside lead to 1 other place" in text
+        assert f"{tree}/weights" in text and "(not there)" in text
+
+    def test_a_long_list_is_cut_until_it_is_asked_for(self, sticky):
+        cmds = sticky.commands
+        plan = {"rows": [], "cut": True,
+                "linked": [(f"/p/{n}", False) for n in range(20)]}
+        short = cmds.plan_lines(plan)
+        assert any("and 12 more" in line for line in short)
+        assert any("cut short" in line for line in short)
+        assert len(cmds.plan_lines(plan, everything=True)) > len(short)
+
+    def test_each_answer_lets_in_what_it_says(self, sticky, box, tree):
+        cmds = sticky.commands
+        plan = cmds.grant_plan([(f"{tree}/default/env", False),
+                                (f"{tree}/runs", True)])
+        rows, problem = cmds.apply_plan("/p", plan, "y")
+        assert not problem
+        assert box.granted("/p") == [(f"{tree}/default/env", False),
+                                     (f"{tree}/runs", True)]
+        cmds.apply_plan("/q", plan, "a")
+        assert (f"{tree}/weights", False) in box.granted("/q"), \
+            "all is the links too"
+        cmds.apply_plan("/r", plan, "r")
+        assert all(not write for _, write in box.granted("/r")), \
+            "read-only whatever was asked"
+
+    def test_the_question_says_what_a_yes_costs(self, sticky, tree,
+                                                monkeypatch, capsys):
+        cmds = sticky.commands
+        plan = cmds.grant_plan([(f"{tree}/default/env", True)])
+        monkeypatch.setattr("builtins.input", lambda prompt="": "a")
+        assert cmds.ask_review(plan, "Claude", "the env", True) == "a"
+        import re
+        out = " ".join(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "",
+                              capsys.readouterr().out).split())
+        assert "everything the agent started in it is stopped" in out
+        assert "a allow them and the 1 linked place" in out
+        assert "r allow, but read-only" in out and "(the env)" in out
+        monkeypatch.setattr("builtins.input", lambda prompt="": "")
+        assert cmds.ask_review(plan, "Claude", "", False) == "", \
+            "Enter alone decides later"
+        assert "restarts this tab" not in capsys.readouterr().out, \
+            "and an unfenced tab has nothing to restart"
+
+    def test_the_key_opens_the_review_in_a_floating_pane(self, sticky,
+                                                         monkeypatch):
         import argparse
-        cmds, calls = sticky.commands, []
+        cmds, opened = sticky.commands, []
 
         class FakeTmux:
             socket = "/tmp/sock"
@@ -2279,42 +2365,16 @@ class TestTheKeyThatAnswers:
                 return True
 
             def option(self, pane, name):
-                return {"@sticky_home": home, "@sticky_project": "/p",
-                        "@sticky_role": "claude",
-                        "@sticky_agent": "claude"}.get(name, "")
-
-            def ok(self, *words):
-                calls.append(words)
+                return {"@sticky_project": "/p", "@sticky_role": "claude",
+                        "@sticky_agent": "claude",
+                        "@sticky_agent_cmd": "claude"}.get(name, "")
 
         monkeypatch.setattr(cmds, "Tmux", FakeTmux)
+        monkeypatch.setattr(cmds, "open_prompt",
+                            lambda tm, command, pane, height="30%":
+                            opened.append(command))
         cmds.cmd_grant(argparse.Namespace(
             socket="/tmp/sock", pane="%12", project=None, client="/dev/tty1",
-            path=None, write=False, revoke=False, ask=True, answer=None,
-            request=None, typed=None, quiet=False, store=None))
-        return calls[0]
-
-    def test_with_nothing_asked_it_asks_for_a_path(self, sticky, monkeypatch,
-                                                   tmp_path):
-        words = self.ask(sticky, monkeypatch, str(tmp_path))
-        assert words[0] == "command-prompt" and "-1" not in words
-        assert '--typed "%%%"' in words[-1]
-
-    def test_with_a_request_waiting_it_is_one_key(self, sticky, monkeypatch,
-                                                  tmp_path):
-        folder = tmp_path / ".sticky-requests"
-        folder.mkdir()
-        (folder / "1-1").write_text("/p/sub\nwrite\n/vol/data\nthe runs\n")
-        words = self.ask(sticky, monkeypatch, str(tmp_path))
-        assert "-1" in words
-        said = words[words.index("-p") + 1]
-        assert "write to /vol/data (the runs)" in said
-        assert "r read only" in said
-        assert '--answer "%%%"' in words[-1]
-
-    def test_the_template_never_spells_a_pane_id(self, sticky, monkeypatch,
-                                                 tmp_path):
-        """`%1` in a prompt's template is the first thing typed, and pane 12
-        is `%12`: written out, the answer would land in the middle of the
-        pane's own name."""
-        words = self.ask(sticky, monkeypatch, str(tmp_path))
-        assert "%12" not in words[-1] and "#{pane_id}" in words[-1]
+            path=None, write=False, revoke=False, ask=True, approve=None,
+            review=False, links=False, quiet=False, store=None))
+        assert opened and "--review" in opened[0] and "%12" in opened[0]

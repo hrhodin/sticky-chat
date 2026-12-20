@@ -404,7 +404,7 @@ tmux keeps whatever prefix you configured.
 | `C-g o` | reopen a closed tab: lists what is remembered, a number picks |
 | `C-g ,`, or double-click the tab you are in | rename the tab; the name comes back with it on resume, and an empty one puts the project's back |
 | `C-g B` `C-g b` | box this tab in a container, or take it back out |
-| `C-g G` | answer what this tab's fenced agent has asked for (`y`/`n`), or let it read one more folder: restarts the tab behind the same fence |
+| `C-g G` | review what this tab's fenced agent has asked for and answer it, or let it read one more folder: restarts the tab behind the same fence |
 | `C-g a` `C-g A` | carry on for five more turns (stacks), or until told otherwise |
 | `C-g k` | stop what the tab is running — not the tab |
 | `C-c`, `y`, `M-c` in copy mode | copy the selection to the clipboard; ⌘C sends `M-c` with one line of terminal config |
@@ -953,17 +953,32 @@ door.
 
 **The agent can ask.** A fenced agent finds a `sticky-request` command in
 its home and a note saying what it is for, so on meeting a missing drive it
-asks instead of telling you to start it somewhere else:
+asks instead of telling you to start it somewhere else. Everything in one
+command, because each answer restarts the tab:
 
 ```sh
-~/bin/sticky-request /vol/data/experiment-7             # inside the fence
-~/bin/sticky-request --write /vol/runs to save checkpoints
+# inside the fence
+~/bin/sticky-request /vol/data/exp-7 /vol/envs/tea --write /vol/runs --why training data, the env, and checkpoints
 ```
 
 Nothing is granted by asking. The request shows at the foot of the sidebar
-and on the message line, and `C-g G` answers it with one key: `y` allows it,
-`n` refuses, and for a write request `r` allows reading only. With nothing
-asked, `C-g G` asks you for a path as before. The note goes into the
+and on the message line, and `C-g G` opens the review: every path that was
+asked for, where each really is when it is a link, and the other places that
+links inside them lead to - found before you are asked, a long list cut to
+the first few with `m` to see all of it. Above the keys it says what a yes
+costs: the tab restarts, and whatever the agent had running in it stops.
+
+| answer | what it lets in |
+|---|---|
+| `y` | the paths asked for, and where they really are |
+| `a` | those, and every linked place listed |
+| `r` | the paths, read-only whatever was asked |
+| `n` | nothing; the request is dropped |
+| Enter | nothing yet; it stays waiting |
+
+With nothing asked, `C-g G` asks you for a path and shows the same review.
+`sticky-chat grant --approve y` is the answer without the prompt, and
+`sticky-chat grant PATH --links` is `a` from a shell. The note goes into the
 agent's own instructions file inside the fence (`~/.claude/CLAUDE.md`,
 `~/.codex/AGENTS.md`) as a marked block; whatever else is in the file is
 left alone.
@@ -971,9 +986,9 @@ left alone.
 **Links.** A granted path that is a link has two names, and both go in: the
 one you granted and the one it really is, each at its own path - a Python
 environment granted as `/media/default/…/.venv` records
-`/media/internal/nvme/…/.venv` inside itself. Links found *inside* a granted
-folder that lead elsewhere are not followed; `grant` lists them so you can
-grant the ones you mean.
+`/media/internal/nvme/…/.venv` inside itself. Links *inside* a granted
+folder that lead elsewhere are looked for, to any depth within a couple of
+seconds, and listed; they are let in only by `a` or `--links`.
 
 There is no asking at the moment the agent reaches for a file. A
 namespace's mounts and a container's volumes are settled when it starts, so

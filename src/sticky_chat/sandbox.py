@@ -105,6 +105,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 
 from .agents import Agent, conversation_file
@@ -1379,32 +1380,71 @@ def with_targets(grants: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
     return rows
 
 
-def links_out(where: str, limit: int = 400) -> list[str]:
-    """Links just inside `where` that lead somewhere a grant of it does not
-    reach, as "name -> target". The top level only, and a bounded number of
-    entries: a dataset can hold a million files, and this is asked on a key.
+# How far a look for links goes before it stops and says it stopped. A
+# dataset can hold a million files and this is asked on a key.
+LINK_ENTRIES = 30000
+LINK_SECONDS = 2.0
+# More links than this into one directory, and it is the directory that is
+# offered rather than each file in it.
+LINK_FILES = 5
 
-    Reported rather than followed. The path itself is followed because it is
-    what was asked for; a link found inside is somebody else's decision
-    about where things are, and mounting wherever a tree happens to point
-    is how a grant of one folder becomes a grant of a disk.
+
+def linked_places(where: str, limit: int = LINK_ENTRIES,
+                  seconds: float = LINK_SECONDS) -> tuple[list[str], bool]:
+    """Where the links inside `where` lead, when that is somewhere a grant
+    of it does not reach. The places, and whether the look was cut short.
+
+    Places and not links, because a place is what gets mounted: a link to a
+    directory is that directory, a link to a file is that file, and a
+    directory that many links point into is offered whole rather than as a
+    hundred rows. Anything under another place on the list, under `where`
+    itself, or in the system directories every fence already has, is left
+    off.
+
+    Found and listed, never followed without being asked: mounting wherever
+    a tree happens to point is how a grant of one folder becomes a grant of
+    a disk. The person answering sees every place before saying yes to it.
     """
-    real, found = os.path.realpath(where), []
-    try:
-        with os.scandir(where) as entries:
-            for n, entry in enumerate(entries):
-                if n >= limit:
-                    break
-                if not entry.is_symlink():
-                    continue
-                target = os.path.realpath(entry.path)
-                if not (under(target, real) or under(target, where)
-                        or any(under(target, root)
-                               for root in (*MUST_BIND, *MAY_BIND))):
-                    found.append(f"{entry.name} -> {target}")
-    except OSError:
-        pass
-    return sorted(found)
+    real = os.path.realpath(where)
+    if not os.path.isdir(real):
+        return [], False
+    started, seen, cut = time.monotonic(), 0, False
+    dirs: set[str] = set()
+    files: dict[str, set[str]] = {}
+    stack = [real]
+    while stack and not cut:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > limit or time.monotonic() - started > seconds:
+                        cut = True
+                        break
+                    if entry.is_symlink():
+                        target = os.path.realpath(entry.path)
+                        if (not os.path.exists(target)
+                                or under(target, real) or under(target, where)
+                                or any(under(target, root) for root in
+                                       (*MUST_BIND, *MAY_BIND))):
+                            continue
+                        if os.path.isdir(target):
+                            dirs.add(target)
+                        else:
+                            files.setdefault(os.path.dirname(target),
+                                             set()).add(target)
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    for parent, inside in files.items():
+        if len(inside) > LINK_FILES and parent != "/":
+            dirs.add(parent)
+        else:
+            dirs.update(inside)
+    places = sorted(dirs)
+    return [place for place in places
+            if not any(other != place and under(place, other)
+                       for other in places)], cut
 
 
 def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
@@ -1445,23 +1485,40 @@ REQUESTS = ".sticky-requests"
 REQUEST_SCRIPT = """\
 #!/bin/sh
 # Written by sticky-chat, and rewritten whenever a tab opens: ask the person
-# at the keyboard to let this sandbox reach one more path on the host.
+# at the keyboard to let this sandbox reach more of the host.
+#
+#   sticky-request /a /b --write /c --why the dataset and somewhere to save
+#
+# Every path in one go, because each answer restarts the tab. Paths are
+# read-only until --write, which holds for the paths after it (--read
+# switches back); everything after --why is the reason shown to the user.
 mode=read
-if [ "$1" = "--write" ]; then mode=write; shift; fi
-case "$1" in
-  /*) ;;
-  *) echo "usage: sticky-request [--write] /absolute/path [why]" >&2; exit 2;;
-esac
-path=$1; shift
+why=
+list=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --write) mode=write ;;
+    --read) mode=read ;;
+    --why) shift; why="$*"; break ;;
+    /*) list="$list$mode	$1
+" ;;
+    *) why="$*"; break ;;
+  esac
+  shift
+done
+if [ -z "$list" ]; then
+  echo "usage: sticky-request [--write] /absolute/path ... [--why reason]" >&2
+  exit 2
+fi
 dir="$HOME/%s"
 mkdir -p "$dir" || exit 1
 file="$dir/$(date +%%s)-$$"
-printf '%%s\\n%%s\\n%%s\\n%%s\\n' "$PWD" "$mode" "$path" "$*" > "$file.new" \\
+{ printf '%%s\\n%%s\\n' "$PWD" "$why"; printf '%%s' "$list"; } > "$file.new" \\
   && mv "$file.new" "$file" || exit 1
-echo "Asked for $mode access to $path."
-echo "Now stop and tell the user: press C-g G in this tab to answer."
-echo "If they allow it, this tab restarts with the path mounted and the"
-echo "conversation resumes. Anything you started in here is stopped by that."
+echo "Asked. Now stop and tell the user: press C-g G in this tab to answer."
+echo "If they allow it, this tab restarts with the paths mounted and the"
+echo "conversation resumes. Everything you started in here - jobs, watchers,"
+echo "scheduled checks - is stopped by that restart and has to be started again."
 """ % REQUESTS
 
 BRIEF_START = "<!-- sticky-chat sandbox: start -->"
@@ -1477,13 +1534,15 @@ processes running outside are not visible.
 If the task needs a path that is not here, do not give up and do not ask the
 user to start you somewhere else. Run:
 
-    ~/bin/sticky-request /absolute/path          # to read it
-    ~/bin/sticky-request --write /absolute/path  # to write there too
+    ~/bin/sticky-request /path/to/read /another --write /path/to/write --why the reason
 
-then stop and tell the user what you asked for and why. They answer with one
-key (C-g G). If they allow it, this tab restarts with the path mounted at the
-same path and the conversation resumes; processes you started in here are
-stopped by that restart, so ask before starting anything long-running.
+Paths are read-only until `--write`. Ask for everything you expect to need in
+one command, because each answer restarts this tab. Then stop and tell the
+user what you asked for and why. They answer with C-g G. If they allow it,
+this tab restarts with the paths mounted at the same paths and the
+conversation resumes; everything you started in here (jobs, watchers,
+scheduled checks) is stopped by that restart, so ask before starting anything
+long-running, and start it again afterwards.
 {BRIEF_END}
 """
 
@@ -1532,7 +1591,7 @@ def equip_home(home: str) -> None:
 
 def requests_for(home: str, project: str) -> list[dict]:
     """What the agent in `home` has asked for on behalf of `project`, oldest
-    first: {"file", "path", "write", "why"}.
+    first: {"file", "why", "items": [(path, whether to write), ...]}.
 
     A home is shared by every fenced tab of one agent, so a request says
     which directory it was made from and a tab answers for the ones made
@@ -1556,16 +1615,28 @@ def requests_for(home: str, project: str) -> list[dict]:
                 rows = fh.read().split("\n")
         except OSError:
             continue
-        if len(rows) < 3 or not rows[2].startswith("/") \
-                or rows[1] not in ("read", "write") \
-                or not (under(rows[0], here)
-                        or under(os.path.realpath(rows[0]), real)):
+        if len(rows) < 3 or not (under(rows[0], here)
+                                 or under(os.path.realpath(rows[0]), real)):
             continue
-        found.append({"file": os.path.join(folder, name),
-                      "path": os.path.normpath(rows[2]),
-                      "write": rows[1] == "write",
-                      "why": rows[3].strip() if len(rows) > 3 else ""})
+        items = []
+        for row in rows[2:]:
+            mode, tab, path = row.partition("\t")
+            if tab and mode in ("read", "write") and path.startswith("/"):
+                items.append((os.path.normpath(path), mode == "write"))
+        if items:
+            found.append({"file": os.path.join(folder, name),
+                          "why": rows[1].strip(), "items": items})
     return found
+
+
+def asked_for(waiting: list[dict]) -> list[tuple[str, bool]]:
+    """Every path in every waiting request, once each. Asked for twice, a
+    path is writable if either asking said so."""
+    held: dict[str, bool] = {}
+    for request in waiting:
+        for path, write in request["items"]:
+            held[path] = held.get(path, False) or write
+    return list(held.items())
 
 
 def settle(request: dict) -> None:
