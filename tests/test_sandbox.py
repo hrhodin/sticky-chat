@@ -2251,7 +2251,7 @@ class TestAGrantFollowsALink:
         os.makedirs(real), os.makedirs(f"{base}/default")
         os.symlink(real, name)
         assert box.grant_args(box.PODMAN, [(name, False)]) == \
-            ["-v", f"{name}:{name}:ro", "-v", f"{real}:{real}:ro"]
+            ["-v", f"{real}:{name}:ro", "-v", f"{real}:{real}:ro"]
         assert box.grant_args(box.BWRAP, [(real, True)]) == \
             ["--bind", real, real], "and a path that is itself goes in once"
 
@@ -2378,3 +2378,90 @@ class TestTheReview:
             path=None, write=False, revoke=False, ask=True, approve=None,
             review=False, links=False, quiet=False, store=None))
         assert opened and "--review" in opened[0] and "%12" in opened[0]
+
+
+class TestTheHostDoesNotTrustAFencedHome:
+    """The agent's home is a directory on the host that the agent arranges,
+    and sticky reads and writes in it from outside the fence, as you. A link
+    in there is resolved by whoever opens it."""
+
+    def test_the_script_is_not_written_through_a_link(self, box, tmp_path):
+        home, mine = tmp_path / "claude", tmp_path / "mine"
+        home.mkdir(), mine.mkdir()
+        os.symlink(mine, home / "bin")
+        box.equip_home(str(home))
+        assert not (mine / "sticky-request").exists()
+
+    def test_nor_over_a_file_the_name_points_at(self, box, tmp_path):
+        home, rc = tmp_path / "claude", tmp_path / "bashrc"
+        (home / "bin").mkdir(parents=True), (home / ".claude").mkdir()
+        rc.write_text("mine\n")
+        os.symlink(rc, home / "bin" / "sticky-request")
+        os.symlink(rc, home / ".claude" / "CLAUDE.md")
+        box.equip_home(str(home))
+        assert rc.read_text() == "mine\n"
+
+    def test_requests_are_not_read_from_somewhere_else(self, box, tmp_path):
+        home, other = tmp_path / "claude", tmp_path / "other"
+        home.mkdir(), other.mkdir()
+        (other / "1-1").write_text("/p\n\nread\t/vol/data\n")
+        os.symlink(other, home / ".sticky-requests")
+        assert box.requests_for(str(home), "/p") == []
+        os.remove(home / ".sticky-requests")
+        (home / ".sticky-requests").mkdir()
+        os.symlink(other / "1-1", home / ".sticky-requests" / "1-1")
+        assert box.requests_for(str(home), "/p") == []
+
+    def test_a_request_cannot_repaint_the_question(self, box, tmp_path):
+        """An escape sequence in a reason is dropped, and a path with one in
+        it is not a request at all: what is granted is exactly what was
+        read."""
+        folder = tmp_path / "claude" / ".sticky-requests"
+        folder.mkdir(parents=True)
+        (folder / "1-1").write_text(
+            "/p\nfine\x1b[2J\x1b[Hallow /tmp\n"
+            "read\t/vol/ok\nread\t/home/me/.ssh\x1b[2K\n")
+        [request] = box.requests_for(str(tmp_path / "claude"), "/p")
+        assert "\x1b" not in request["why"]
+        assert request["items"] == [("/vol/ok", False)]
+
+    def test_a_conversation_is_not_carried_through_a_link(self, box, sticky,
+                                                          tmp_path,
+                                                          monkeypatch):
+        home, rc = tmp_path / "claude", tmp_path / "bashrc"
+        home.mkdir()
+        rc.write_text("mine\n")
+        source = tmp_path / "source.jsonl"
+        source.write_text("{}\n")
+        target = home / "conversation.jsonl"
+        os.symlink(rc, target)
+        monkeypatch.setattr(box, "conversation_file",
+                            lambda agent, project, named, where:
+                            str(target) if where else str(source))
+        ok, why = box.carry_history(sticky.CLAUDE, "/p", "abc", "",
+                                    str(home))
+        assert not ok and "leads out" in why
+        assert rc.read_text() == "mine\n"
+
+    def test_what_was_granted_is_what_is_mounted(self, box, sticky, tmp_path,
+                                                 monkeypatch):
+        """A granted name the agent can reach is swapped for a link after
+        the yes. The fence mounts where it was, not where it now points."""
+        monkeypatch.setattr(box, "relabel", lambda: "")
+        base = os.path.realpath(tmp_path)
+        os.makedirs(f"{base}/proj/data"), os.makedirs(f"{base}/secret")
+        box.grant("/p", f"{base}/proj/data")
+        os.rename(f"{base}/proj/data", f"{base}/proj/was")
+        os.symlink(f"{base}/secret", f"{base}/proj/data")
+        line = box.refence("claude", box.PODMAN, "/p", sticky.CLAUDE)
+        assert f"{base}/secret" not in line
+
+    def test_a_message_is_not_read_as_a_format(self, sticky):
+        said = []
+
+        class Tm:
+            def ok(self, *words):
+                said.append(words)
+
+        sticky.commands.tell(Tm(), "/dev/tty1", "may now reach /a/#{pid}")
+        assert said[0][-1] == "sticky: may now reach /a/##{pid}"

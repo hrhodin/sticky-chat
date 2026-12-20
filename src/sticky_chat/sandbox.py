@@ -1156,6 +1156,46 @@ def bwrap_command(command: str, project: str, agent: Agent,
     return " ".join([*(shell_quote(word) for word in args), command])
 
 
+def stays_in(home: str, path: str) -> bool:
+    """Whether `path`, links followed, is still inside `home`.
+
+    The question to ask before this process - which runs on the host, as
+    you - reads or writes anything in a fenced agent's home. That directory
+    is the agent's to arrange, and a link in it is resolved by whoever opens
+    it: `bin` pointing at your own ~/.local/bin, or a transcript pointing at
+    ~/.bashrc, would have the host do the agent's writing for it, outside
+    the fence. Anything that leads out is left alone.
+    """
+    top = os.path.realpath(home)
+    return under(os.path.realpath(path), top)
+
+
+def write_inside(home: str, path: str, text: str, mode: int = 0o644) -> bool:
+    """Write a file in a fenced agent's home, and never through a link."""
+    if not stays_in(home, path):
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not stays_in(home, path):
+            return False
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, mode, follow_symlinks=False) \
+            if os.chmod in os.supports_follow_symlinks else os.chmod(path, mode)
+    except OSError:
+        return False
+    return True
+
+
+def plain(text: str, limit: int = 200) -> str:
+    """Text an agent wrote, made safe to put on a terminal: no control
+    characters, so nothing in it can move the cursor, clear the screen or
+    repaint what the person answering is about to read."""
+    return "".join(ch for ch in text if ch.isprintable())[:limit]
+
+
 def under(path: str, root: str) -> bool:
     """Whether `path` is `root` or something inside it."""
     root = root.rstrip("/")
@@ -1263,6 +1303,12 @@ def carry_history(agent: Agent, project: str, session: str,
             return False, (f"this tab's {agent.short} conversation has no id "
                            f"written down, so it cannot be carried")
         return True, ""                 # keeps none: nothing to carry
+    # The half of this that is in a fenced home is the agent's to arrange,
+    # and a copy follows links at both ends: see `stays_in`.
+    for home, path in ((old_home, source), (new_home, target)):
+        if home and not stays_in(home, path):
+            return False, ("the conversation's file in the sandbox is a "
+                           "link that leads out of it, and was not followed")
     try:
         if not os.path.exists(source):
             return True, ""             # a tab that has not said anything yet
@@ -1300,8 +1346,21 @@ def all_grants() -> dict:
 
 def granted(project: str) -> list[tuple[str, bool]]:
     """What `project` has been let reach, as (path, whether it may write)."""
+    return [(path, write) for path, write, _ in granted_rows(project)]
+
+
+def granted_rows(project: str) -> list[tuple[str, bool, str]]:
+    """The same, with where each path really was on the day it was granted.
+
+    That last part is what gets mounted. Resolved again at every restart, a
+    granted name that sits somewhere the agent can write - under the
+    project, under another grant - could be swapped for a link to anywhere
+    between the day you said yes and the next time the tab started, and the
+    fence would follow it. What was looked at is what goes in.
+    """
     rows = all_grants().get(os.path.abspath(project)) or []
-    return [(str(row["path"]), bool(row.get("write")))
+    return [(str(row["path"]), bool(row.get("write")),
+             str(row.get("real") or ""))
             for row in rows if isinstance(row, dict) and row.get("path")]
 
 
@@ -1326,7 +1385,8 @@ def grant(project: str, path: str, write: bool = False) -> str:
     key = os.path.abspath(project)
     rows = [row for row in held.get(key) or []
             if isinstance(row, dict) and row.get("path") != where]
-    rows.append({"path": where, "write": bool(write)})
+    rows.append({"path": where, "write": bool(write),
+                 "real": os.path.realpath(where)})
     held[key] = rows
     return _keep_grants(held)
 
@@ -1360,23 +1420,29 @@ def _keep_grants(held: dict) -> str:
     return ""
 
 
-def with_targets(grants: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
-    """The list, with what each name really is added after it.
+def with_targets(grants: list[tuple]) -> list[tuple[str, str, bool]]:
+    """The list as mounts: (the real directory, where it appears, write).
 
     A granted path that is a link - or sits under one - is two places: the
-    name that was granted, and the directory the name leads to. An engine
-    mounts the second at the first, which is enough until something inside
-    says where it really lives: a Python environment records its real path,
-    and its own links are absolute ones into it. So the real path goes in
-    too, at its own path, with the same permission. Found with a venv at
-    /media/default/... that was really on /media/internal/nvme/...
+    name that was granted, and the directory the name leads to. The real
+    directory goes in at both, because something inside usually says where
+    it really lives: a Python environment records its real path, and its own
+    links are absolute ones into it. Found with a venv at /media/default/...
+    that was really on /media/internal/nvme/...
+
+    The real directory is the one written down when the grant was made (see
+    `granted_rows`); a row from before that was kept, or a bare (path,
+    write), is resolved now.
     """
     seen, rows = set(), []
-    for where, write in grants:
-        for path in (where, os.path.realpath(where)):
-            if path not in seen:
-                seen.add(path)
-                rows.append((path, write))
+    for grant_row in grants:
+        where, write = grant_row[0], grant_row[1]
+        real = (grant_row[2] if len(grant_row) > 2 else "") \
+            or os.path.realpath(where)
+        for at in (where, real):
+            if at not in seen:
+                seen.add(at)
+                rows.append((real, at, write))
     return rows
 
 
@@ -1459,15 +1525,15 @@ def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
     """
     words: list[str] = []
     label = relabel().lstrip(":") if fence.cli else ""
-    for where, write in with_targets(grants):
-        if not os.path.exists(where):
+    for real, where, write in with_targets(grants):
+        if not os.path.exists(real):
             continue
         if fence is BWRAP:
-            words += ["--bind" if write else "--ro-bind", where, where]
+            words += ["--bind" if write else "--ro-bind", real, where]
         elif fence.cli:
             how = ",".join(part for part in ("" if write else "ro", label)
                            if part)
-            words += ["-v", f"{where}:{where}" + (f":{how}" if how else "")]
+            words += ["-v", f"{real}:{where}" + (f":{how}" if how else "")]
     return words
 
 
@@ -1554,6 +1620,9 @@ def equip_home(home: str) -> None:
     """Put the asking script, and the note that says it exists, in a fenced
     agent's home.
 
+    Written by the host into a directory the agent arranges, so neither
+    file is written through a link: see `stays_in`.
+
     The script is ours and is rewritten every time, so a fix to it reaches a
     home made last month. The note is a marked block in a file that may hold
     the user's own instructions: the block is replaced, and nothing outside
@@ -1561,32 +1630,33 @@ def equip_home(home: str) -> None:
     run - what one does on finding a drive missing is report that it cannot
     do the job from here.
     """
+    write_inside(home, os.path.join(home, "bin", "sticky-request"),
+                 REQUEST_SCRIPT, 0o755)
+    name = BRIEF_FILES.get(os.path.basename(home.rstrip("/")))
+    if not name:
+        return
+    path = os.path.join(home, name)
+    if not stays_in(home, path):
+        return
     try:
-        os.makedirs(os.path.join(home, "bin"), exist_ok=True)
-        script = os.path.join(home, "bin", "sticky-request")
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(REQUEST_SCRIPT)
-        os.chmod(script, 0o755)
-        name = BRIEF_FILES.get(os.path.basename(home.rstrip("/")))
-        if not name:
-            return
-        path = os.path.join(home, name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        try:
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            text = ""
-        if BRIEF_START in text and BRIEF_END in text:
-            head, _, rest = text.partition(BRIEF_START)
-            fresh = head + BRIEF.rstrip("\n") + rest.partition(BRIEF_END)[2]
-        else:
-            fresh = (text.rstrip("\n") + "\n\n" if text.strip() else "") + BRIEF
-        if fresh != text:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(fresh)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
     except OSError:
-        pass                            # a tab is worth more than a note
+        text = ""
+    if BRIEF_START in text and BRIEF_END in text:
+        head, _, rest = text.partition(BRIEF_START)
+        fresh = head + BRIEF.rstrip("\n") + rest.partition(BRIEF_END)[2]
+    else:
+        fresh = (text.rstrip("\n") + "\n\n" if text.strip() else "") + BRIEF
+    if fresh != text:
+        write_inside(home, path, fresh)
+
+
+# What a request may hold. An agent writes these, so each is a bound on how
+# much of the review screen it gets to fill.
+REQUEST_BYTES = 64 * 1024
+REQUEST_PATHS = 40
+REQUEST_FILES = 20
 
 
 def requests_for(home: str, project: str) -> list[dict]:
@@ -1603,15 +1673,25 @@ def requests_for(home: str, project: str) -> list[dict]:
     folder, found = os.path.join(home, REQUESTS), []
     here = os.path.abspath(project)
     real = os.path.realpath(here)
+    # Read by the host from a directory the agent arranges: the folder has
+    # to be a folder in that home and each request a plain file in it, or a
+    # link would have this reading - and `settle` deleting - somewhere else.
+    if os.path.islink(folder) or not stays_in(home, folder):
+        return []
     try:
-        names = sorted(os.listdir(folder))
+        names = sorted(os.listdir(folder))[:REQUEST_FILES]
     except OSError:
         return []
     for name in names:
         if name.endswith(".new"):
             continue
         try:
-            with open(os.path.join(folder, name), encoding="utf-8") as fh:
+            path = os.path.join(folder, name)
+            about = os.lstat(path)
+            if not stat.S_ISREG(about.st_mode) \
+                    or about.st_size > REQUEST_BYTES:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
                 rows = fh.read().split("\n")
         except OSError:
             continue
@@ -1621,11 +1701,15 @@ def requests_for(home: str, project: str) -> list[dict]:
         items = []
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
-            if tab and mode in ("read", "write") and path.startswith("/"):
+            # A path with a control character in it is not shown cleaned
+            # up: what is granted has to be exactly what was read.
+            if (tab and mode in ("read", "write") and path.startswith("/")
+                    and path.isprintable()):
                 items.append((os.path.normpath(path), mode == "write"))
         if items:
             found.append({"file": os.path.join(folder, name),
-                          "why": rows[1].strip(), "items": items})
+                          "why": plain(rows[1].strip()),
+                          "items": items[:REQUEST_PATHS]})
     return found
 
 
@@ -1917,7 +2001,7 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
         return inside
     # What the project has been granted, ahead of what this one command
     # line asked for, so an argument of yours still has the last word.
-    extra = [*gpu_args(fence), *grant_args(fence, granted(project)),
+    extra = [*gpu_args(fence), *grant_args(fence, granted_rows(project)),
              *(extra or [])]
     if fence is BWRAP:
         return bwrap_command(inside, project, agent, extra)

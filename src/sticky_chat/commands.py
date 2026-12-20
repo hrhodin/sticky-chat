@@ -1610,7 +1610,10 @@ def tell(tm: Tmux, client: str | None, message: str) -> None:
     in a shell - the terminal that is there is the right place after all.
     """
     if client:
-        tm.ok("display-message", "-c", client, f"sticky: {message}")
+        # `#` doubled, because tmux reads a message as a format and what is
+        # said here often has a path in it - sometimes one an agent chose.
+        tm.ok("display-message", "-c", client,
+              f"sticky: {message}".replace("#", "##"))
     else:
         print(f"sticky: {message}", file=sys.stderr)
 

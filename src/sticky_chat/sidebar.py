@@ -1232,7 +1232,8 @@ def cmd_sidebar(args) -> int:
                 asking = ask_line(requests_for(home, project)) if home else ""
                 if asking and asking != asked_of:
                     tm.ok("display-message",
-                          f"sticky: {agent.short} asks - {asking}")
+                          f"sticky: {agent.short} asks - {asking}"
+                          .replace("#", "##"))
                 asked_of = asking
 
             # How much Claude has printed since you scrolled back. The view
