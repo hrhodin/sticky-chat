@@ -37,6 +37,13 @@ host's own credential added on this side. The agent gets the repository and
 never the token. Reading and writing are separate permissions, because
 `git-upload-pack` and `git-receive-pack` are separate URLs.
 
+A host that talks to the forge by SSH key has no such credential to add.
+When the forge wants a login and git has none, or the one it has is
+refused, the relay runs `ssh git@<host> git-upload-pack '<repo>.git'` on
+the host and carries the same request to it: what the client sends over
+HTTP goes to that program's stdin, and what it prints is the answer. The
+key stays where it was, like the token. See `ssh_command`.
+
 Writing is not one permission either. A push begins by saying what it will
 do to each ref - create it, move it, delete it - and the relay reads that
 before anything is sent on. An agent's ordinary work is a branch of its own:
@@ -91,6 +98,7 @@ import itertools
 import json
 import os
 import re
+import select
 import signal
 import socket
 import ssl
@@ -100,6 +108,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections import namedtuple
 from collections.abc import Iterable, Iterator
 from typing import Callable
@@ -142,6 +151,7 @@ CHUNK = 64 * 1024
 # one that does not is not ordinary work.
 PUSH_HEAD_LIMIT = 1024 * 1024
 PUSH_REPORT_LIMIT = 1024 * 1024        # of the answer, to learn what took
+SSH_EARLY_LIMIT = 16 * 1024 * 1024     # of an answer that began too soon
 
 
 # --------------------------------------------------------------- the list --
@@ -944,6 +954,194 @@ def git_credential(host: str, path: str) -> tuple | None:
     return None
 
 
+# ------------------------------------------------------------ the ssh way --
+
+# What a client may say in `Git-Protocol` and have passed on. The value
+# becomes an environment variable on the host, so it is one of these or it
+# is nothing.
+GIT_PROTOCOLS = ("version=2", "version=1")
+
+
+def git_protocol(headers: list) -> str | None:
+    """The `Git-Protocol` a request asked for, if it is one we know."""
+    values = _header(headers, "git-protocol")
+    if len(values) == 1 and values[0] in GIT_PROTOCOLS:
+        return values[0]
+    return None
+
+
+def ssh_command(host: str, repo: str, service: str,
+                protocol: str | None = None) -> tuple:
+    """The command that serves a repository over SSH, as `(argv, env)`:
+    what git itself runs for `git@host:owner/repo.git`.
+
+    The user's own `~/.ssh/config` applies, which is wanted: it is where
+    their key and their host aliases are. Nothing else is taken from
+    anywhere. Git's variables are cleared, so no `GIT_SSH` or
+    `GIT_SSH_COMMAND` names another program. `BatchMode` means a key that
+    needs a passphrase typed, or a host key nobody has accepted, is a
+    failure and not a question, because nobody is at this process's
+    terminal.
+
+    The host and the repository come from a request, and have been
+    checked before they get here. They are checked again, the destination
+    goes after `--`, and the path is quoted for the shell at the far end.
+    ValueError for anything that is not a plain name."""
+    if (host.startswith("-") or ip_of(host) is not None
+            or not valid_name(host) or normalize_repo(repo) != repo
+            or service not in _GIT_SERVICES):
+        raise ValueError("not a git host and repository")
+    if protocol is not None and protocol not in GIT_PROTOCOLS:
+        raise ValueError("not a protocol version")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    argv = ["ssh", "-T", "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={int(CONNECT_TIMEOUT)}"]
+    if protocol:
+        # How git asks for protocol v2 over SSH. A server that does not
+        # accept the variable answers in the old protocol, and the client
+        # can tell which it got.
+        env["GIT_PROTOCOL"] = protocol
+        argv += ["-o", "SendEnv=GIT_PROTOCOL"]
+    path = (repo + ".git").replace("'", "'\\''")
+    return argv + ["--", f"git@{host}", f"{service} '{path}'"], env
+
+
+class _Ssh:
+    """One run of the far end's `git-upload-pack` or `git-receive-pack`.
+
+    It says what it has, up to a flush, and then listens. Its stderr goes
+    nowhere: it is ssh talking to whoever holds the key, which is not the
+    client."""
+
+    def __init__(self, argv: list, env: dict):
+        self.process = subprocess.Popen(
+            argv, env=env, cwd="/", bufsize=0, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        self.buffer = b""
+        self.sending = False
+
+    def read(self, gone: Callable | None = None) -> bytes:
+        """The next piece of what it prints; empty when it has finished,
+        or has said nothing for as long as an upstream may, or when
+        `gone` says nobody is waiting for it any more."""
+        if self.buffer:
+            data, self.buffer = self.buffer, b""
+            return data
+        out = self.process.stdout
+        until = time.monotonic() + RELAY_TIMEOUT
+        try:
+            while not select.select([out], [], [], 1.0)[0]:
+                if time.monotonic() > until or (gone and gone()):
+                    return b""
+            return os.read(out.fileno(), CHUNK)
+        except (OSError, ValueError):
+            return b""                     # closed under us: it is over
+
+    def advertisement(self) -> Iterator[bytes]:
+        """What it says first, a pkt-line at a time, up to and including
+        the flush. EOFError if it ends before saying anything in git's
+        packet format, which is what a refused login looks like from
+        here. An ending after that is passed on as it is: the far end has
+        said why."""
+        said = False
+        while True:
+            try:
+                got = _pkt(self.buffer, 0)
+            except ValueError:
+                if not said:
+                    raise EOFError from None
+                return
+            if got is None:
+                data = self.read()
+                if not data:
+                    if not said:
+                        raise EOFError
+                    return
+                self.buffer += data
+                continue
+            line, end = got
+            piece, self.buffer = self.buffer[:end], self.buffer[end:]
+            said = True
+            yield piece
+            if line is None:
+                return
+
+    def send(self, body: Iterable) -> None:
+        """Write a request to it and say that is all. If the request
+        cannot be read to its end, the process is stopped instead: half a
+        request must not be taken for a whole one."""
+        self.sending = True
+        try:
+            for piece in body:
+                view = memoryview(piece)
+                while view:
+                    view = view[os.write(self.process.stdin.fileno(),
+                                         view[:CHUNK]):]
+        except BrokenPipeError:
+            pass                           # it has gone; so will its answer
+        except (OSError, EOFError, ValueError, zlib.error):
+            self.stop()
+        finally:
+            with contextlib.suppress(OSError):
+                self.process.stdin.close()
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            with contextlib.suppress(OSError):
+                self.process.kill()
+
+    def close(self) -> None:
+        """Stop it if it is still running, and collect it. The pipe a
+        `send` is writing to is that thread's to close."""
+        self.stop()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            self.process.wait(timeout=5)
+        with contextlib.suppress(OSError):
+            self.process.stdout.close()
+        if not self.sending:
+            with contextlib.suppress(OSError):
+                self.process.stdin.close()
+
+
+def _gunzip(body: Iterable) -> Iterator[bytes]:
+    """A gzipped body, as it comes, with the gzip taken off."""
+    unpack = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    for piece in body:
+        data = unpack.decompress(piece)
+        if data:
+            yield data
+    data = unpack.flush()
+    if data:
+        yield data
+
+
+class _SshAnswer:
+    """What an `_Ssh` printed, in the shape of an HTTP response: the
+    headers a git server sends, and the body a piece at a time."""
+
+    status, reason = 200, "OK"
+
+    def __init__(self, kind: str, pieces: Iterable):
+        self.kind = kind
+        self.pieces = iter(pieces)
+
+    def getheader(self, name: str, default=None):
+        return dict(self.getheaders()).get(name, default)
+
+    def getheaders(self) -> list:
+        return [("Content-Type", f"application/x-{self.kind}"),
+                ("Expires", "Fri, 01 Jan 1980 00:00:00 GMT"),
+                ("Pragma", "no-cache"),
+                ("Cache-Control", "no-cache, max-age=0, must-revalidate")]
+
+    def read1(self, size: int = -1) -> bytes:
+        for piece in self.pieces:
+            if piece:
+                return piece
+        return b""
+
+
 # ------------------------------------------------------------ git requests --
 
 GitRequest = namedtuple("GitRequest", "host repo write tail")
@@ -1364,6 +1562,10 @@ class NetGate:
     `<allowlist>.created` unless said.
     `credential` is `git_credential` unless a test says otherwise, and
     `resolver` is `resolve`.
+    `ssh` is `ssh_command`: what to run to reach a repository by SSH when
+    HTTPS wants a login the host cannot give. A host with an entry in
+    `upstreams` is not reached by SSH unless `ssh` is given, because the
+    entry says it is somewhere else.
     """
 
     def __init__(self, socket_path: str, allowlist_path: str,
@@ -1373,7 +1575,8 @@ class NetGate:
                  resolver: Callable | None = None,
                  ssl_context: ssl.SSLContext | None = None,
                  denied_window: float = DENIED_WINDOW,
-                 created_path: str | None = None):
+                 created_path: str | None = None,
+                 ssh: Callable | None = None):
         self.socket_path = socket_path
         self.allowlist = Allowlist(allowlist_path)
         self.created_path = created_path or allowlist_path + ".created"
@@ -1381,6 +1584,7 @@ class NetGate:
         self.upstreams = dict(upstreams or {})
         self.credential = credential or git_credential
         self.resolver = resolver or resolve
+        self.ssh = ssh
         self.ssl_context = ssl_context
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -1389,6 +1593,8 @@ class NetGate:
         self._lock = threading.Lock()
         self._credentials: dict = {}
         self._credential_lock = threading.Lock()
+        self._routes: dict = {}
+        self._running: set = set()
 
     # -- lifecycle --
 
@@ -1410,9 +1616,12 @@ class NetGate:
             self._listener = None
         with self._lock:
             still_open = list(self._open)
+            running = list(self._running)
         for sock in still_open:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
+        for session in running:
+            session.stop()
         with contextlib.suppress(OSError):
             os.unlink(self.socket_path)
 
@@ -1639,22 +1848,28 @@ class NetGate:
         base = urlsplit(self.upstreams.get(asked.host)
                         or f"https://{asked.host}")
         auth = self._authorization(asked.host, asked.repo + ".git")
+        runner = self._ssh_for(asked.host)
+        # Which way worked last time, and with which credential: a way is
+        # good for as long as the credential is what it was.
+        key = (asked.host, asked.repo, asked.write)
+        way, with_auth = self._routes.get(key) or (None, None)
+        if with_auth != auth:
+            way = None
+        if runner and way is None and body is not None:
+            # A body can be sent once. Before it goes to HTTPS, find out
+            # whether HTTPS will have it.
+            way = ("ssh" if self._wants_login(asked, base, headers, auth)
+                   else "https")
+            self._routes[key] = (way, auth)
+        if runner and way == "ssh":
+            self._relay_ssh(client, request, asked, runner, body, push,
+                            auth)
+            return
         if auth:
             headers.append(("Authorization", auth))
-        connection = self._upstream_http(asked.host, base)
+        connection, response = self._upstream_request(
+            asked, base, request.method, asked.tail, headers, body, chunked)
         try:
-            try:
-                connection.request(
-                    request.method,
-                    f"{base.path.rstrip('/')}/{asked.repo}.git/{asked.tail}",
-                    body=body, headers=dict(headers, Host=base.netloc),
-                    encode_chunked=chunked)
-                response = connection.getresponse()
-            except (http.client.HTTPException, ssl.SSLError) as failed:
-                # The name of what went wrong and never its text: an
-                # exception from an HTTP library may quote the request.
-                raise _Refused(502, f"sticky: {asked.host} did not answer "
-                                    f"({type(failed).__name__})") from None
             if response.status == 401:
                 # Whatever we sent was not good enough, and the client has
                 # nothing to offer instead: anything it sends as a
@@ -1663,11 +1878,22 @@ class NetGate:
                 # has since been replaced.
                 with self._credential_lock:
                     self._credentials.pop(asked.host, None)
+                self._routes.pop(key, None)
+                if runner and body is None:
+                    # Unless the host's SSH key is let in where its
+                    # HTTPS credential was not.
+                    connection.close()
+                    self._routes[key] = ("ssh", auth)
+                    self._relay_ssh(client, request, asked, runner, None,
+                                    push, auth)
+                    return
                 raise _Refused(403, (
                     f"sticky: {asked.host} wants a login for {asked.repo} "
                     + ("and refused the host's credential" if auth else
                        "and the host has no credential for it")
                     + "; the user has to fix that outside the sandbox"))
+            if response.status == 200:
+                self._routes[key] = ("https", auth)
             report, noted = None, None
             if push and push.commands and response.status == 200:
                 report = bytearray()
@@ -1677,6 +1903,168 @@ class NetGate:
             self._send_response(client, request, response, report, noted)
         finally:
             connection.close()
+
+    def _upstream_request(self, asked, base, method, tail, headers,
+                          body=None, chunked=False):
+        """One request to the forge over HTTPS: the connection, to close,
+        and the response."""
+        connection = self._upstream_http(asked.host, base)
+        try:
+            connection.request(
+                method, f"{base.path.rstrip('/')}/{asked.repo}.git/{tail}",
+                body=body, headers=dict(headers, Host=base.netloc),
+                encode_chunked=chunked)
+            return connection, connection.getresponse()
+        except (http.client.HTTPException, ssl.SSLError) as failed:
+            connection.close()
+            # The name of what went wrong and never its text: an
+            # exception from an HTTP library may quote the request.
+            raise _Refused(502, f"sticky: {asked.host} did not answer "
+                                f"({type(failed).__name__})") from None
+        except BaseException:
+            connection.close()
+            raise
+
+    # -- the same, by ssh --
+
+    def _ssh_for(self, host: str) -> Callable | None:
+        """What makes the SSH command for a host, or None where SSH is
+        not a way to it: a host with a port of its own, which is its
+        HTTPS port and says nothing of its SSH one, and a host whose
+        upstream was named."""
+        if ":" in host or host.startswith("-"):
+            return None
+        if self.ssh is not None:
+            return self.ssh
+        return None if host in self.upstreams else ssh_command
+
+    def _wants_login(self, asked, base, headers, auth) -> bool:
+        """Whether the forge answers this repository's `info/refs` with a
+        demand for a login. The answer's body is not read."""
+        service = "git-receive-pack" if asked.write else "git-upload-pack"
+        headers = [(k, v) for k, v in headers
+                   if k.lower() in ("user-agent", "git-protocol")]
+        if auth:
+            headers.append(("Authorization", auth))
+        connection, response = self._upstream_request(
+            asked, base, "GET", "info/refs?service=" + service, headers)
+        connection.close()
+        return response.status == 401
+
+    def _relay_ssh(self, client, request, asked, runner, body, push,
+                   auth) -> None:
+        """Answer a smart-HTTP request from the far end's own program,
+        reached by SSH.
+
+        Over HTTP each request stands alone and over SSH one process
+        hears a whole conversation, so each request gets a process of its
+        own. `info/refs` is what the process says first. A POST is
+        answered by a new process whose first words are passed over,
+        which is then given the body and no more, and whatever it prints
+        is the answer. A fetch that takes several rounds works because
+        the client repeats itself in each round, as HTTP makes it; a
+        round that does not end the conversation leaves the process
+        waiting for more, and closing its stdin ends it after it has
+        answered."""
+        service = "git-receive-pack" if asked.write else "git-upload-pack"
+        key = (asked.host, asked.repo, asked.write)
+        packed = {v.strip().lower()
+                  for v in _header(request.headers, "content-encoding")}
+        packed -= {"", "identity"}
+        if packed - {"gzip", "x-gzip"}:
+            raise _Refused(400, "sticky: a request body is plain or gzip")
+        if packed and body is not None:
+            body = _gunzip(body)
+        try:
+            argv, env = runner(asked.host, asked.repo, service,
+                               git_protocol(request.headers))
+            session = _Ssh(argv, env)
+        except (OSError, ValueError):
+            session = None
+        if session is not None:
+            with self._lock:
+                self._running.add(session)
+        sender = None
+        try:
+            said = session.advertisement() if session else iter(())
+            try:
+                first = next(said, None)
+            except EOFError:
+                first = None
+            if first is None:
+                # Not this way either. Forget it, so that a login made on
+                # the host since is found by the next request.
+                self._routes.pop(key, None)
+                raise _Refused(403, (
+                    f"sticky: {asked.host} wants a login for {asked.repo}: "
+                    + ("the host's HTTPS credential was refused" if auth
+                       else "the host has no HTTPS credential")
+                    + " and SSH was refused; the user has to fix that "
+                      "outside the sandbox (`gh auth setup-git`, or an SSH "
+                      f"key that works for `ssh -T git@{asked.host}`)"))
+            if request.method == "GET":
+                # Protocol v2 begins by saying so and is passed on as it
+                # is. The older ones are announced, as an HTTP server
+                # announces them.
+                named = b"" if first[4:].rstrip(b"\n") == b"version 2" else (
+                    _pkt_line(f"# service={service}\n".encode()) + b"0000")
+                answer = _SshAnswer(f"{service}-advertisement",
+                                    itertools.chain([named, first], said))
+                self._send_response(client, request, answer)
+                return
+            for _ in said:
+                pass
+            # Both directions at once: the far end may speak before it
+            # has heard everything, and neither side may be left waiting
+            # on a full pipe.
+            sender = threading.Thread(target=session.send,
+                                      args=(body or (),), daemon=True)
+            sender.start()
+
+            def gone() -> bool:
+                # Once the request is all here, the client has nothing
+                # more to say: an ending from it is it hanging up.
+                if sender.is_alive():
+                    return False
+                try:
+                    return (bool(select.select([client], [], [], 0)[0])
+                            and not client.recv(1, socket.MSG_PEEK))
+                except OSError:
+                    return True
+
+            # An HTTP answer comes after the request. What the far end
+            # says while it is still listening - that it knows a commit,
+            # how far it has got - is kept until the request is all in.
+            early, kept = [], 0
+            while sender.is_alive() and kept < SSH_EARLY_LIMIT:
+                piece = session.read(gone)
+                if not piece:
+                    break
+                early.append(piece)
+                kept += len(piece)
+            answer = _SshAnswer(f"{service}-result", itertools.chain(
+                early, iter(lambda: session.read(gone), b"")))
+            report, noted = None, None
+            if push and push.commands:
+                report = bytearray()
+
+                def noted():
+                    self._note_pushed(asked, push, bytes(report))
+            self._send_response(client, request, answer, report, noted)
+        finally:
+            if session is not None:
+                session.stop()
+            if sender is not None:
+                sender.join(timeout=2)
+                if sender.is_alive():
+                    # Still reading a body nobody will hear the rest of.
+                    with contextlib.suppress(OSError):
+                        client.shutdown(socket.SHUT_RD)
+                    sender.join(timeout=2)
+            if session is not None:
+                session.close()
+                with self._lock:
+                    self._running.discard(session)
 
     def _check_push(self, client, request, asked, body, entry):
         """Read what a push says it will do and decide, before anything of

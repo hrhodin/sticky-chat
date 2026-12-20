@@ -1574,6 +1574,21 @@ matmul - and not yet run through sticky there. `host_base` passes
 the Dockerfile copies node out of node's image onto it. Both bases were built
 with docker on a Mac, uid 1000, and ran `claude --version` and `python3`.
 
+**The git relay's login.** `netgate.py` carries git for a fenced tab, and
+its docstring is the description. The login is the part with a choice in it.
+The relay asks `git credential fill` and forwards the request over HTTPS
+with what it gets. If the forge answers 401 - there is no credential, or it
+is stale - the same request is served by `ssh git@<host> git-upload-pack
+'<repo>.git'` run on the host (`ssh_command`, `_relay_ssh`): one process for
+each HTTP request, its first words passed over on a POST, its stdin closed
+after the body. Which way worked is remembered for each repository and
+service, so a POST does not send its body to an HTTPS that will refuse it;
+with nothing remembered, a POST is preceded by an `info/refs` GET that finds
+out. A push is read and held before the way is chosen, so the rules are the
+same on both. Neither the credential nor the key enters the sandbox. The
+tests put `git upload-pack <bare repo>` in the place of ssh, which speaks
+the same on stdin and stdout; no real SSH server has been tried.
+
 **The namespace fence.** `bwrap`, and untested: written from bubblewrap's
 documentation on a machine that cannot run it, so the tests cover the
 composed line and one integration test skips itself everywhere but Linux.

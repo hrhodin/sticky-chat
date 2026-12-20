@@ -1055,8 +1055,10 @@ again; tabs already open keep what they have):
   other agent - and nothing else. There is one list per project and agent;
 - **git goes through a relay**: `github.com`, `gitlab.com`, `bitbucket.org`
   and `codeberg.org` URLs work unchanged, but only for repositories on the
-  list, with fetching and pushing allowed apart. Your credential is added
-  on the host and never enters the container;
+  list, with fetching and pushing allowed apart. The relay logs in on the
+  host, with your HTTPS credential if git has one there and with your SSH
+  key if not, so a remote that works for you outside works inside. Neither
+  enters the container;
 - **a push is read before it is passed on.** With push approved, the agent
   may create branches and change or delete the ones it created through the
   relay. A push that would change or delete any other branch, or touch a

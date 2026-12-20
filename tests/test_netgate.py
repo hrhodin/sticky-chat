@@ -1688,3 +1688,297 @@ def test_a_real_clone_and_real_pushes_through_everything(
         backend.server_close()
     with open(paths.denied) as handle:
         assert "s3cret" not in handle.read()
+
+
+# ------------------------------------------------------------ the ssh way --
+
+def test_the_ssh_command_is_fixed_but_for_checked_names(monkeypatch):
+    monkeypatch.setenv("GIT_SSH", "/tmp/evil")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "evil --flag")
+    monkeypatch.setenv("GIT_DIR", "/somewhere/.git")
+    monkeypatch.setenv("GIT_PROTOCOL", "version=9")
+    argv, env = ng.ssh_command("github.com", "owner/name", "git-upload-pack")
+    assert argv == ["ssh", "-T", "-o", "BatchMode=yes",
+                    "-o", f"ConnectTimeout={int(ng.CONNECT_TIMEOUT)}",
+                    "--", "git@github.com",
+                    "git-upload-pack 'owner/name.git'"]
+    assert [name for name in env if name.startswith("GIT_")] == []
+    assert env["PATH"] == os.environ["PATH"]
+
+    argv, env = ng.ssh_command("github.com", "owner/name",
+                               "git-receive-pack", "version=2")
+    assert argv[-3:] == ["--", "git@github.com",
+                         "git-receive-pack 'owner/name.git'"]
+    assert argv[argv.index("--") - 2:argv.index("--")] == [
+        "-o", "SendEnv=GIT_PROTOCOL"]
+    assert [(k, v) for k, v in env.items() if k.startswith("GIT_")] == [
+        ("GIT_PROTOCOL", "version=2")]
+    # No protocol asked for is no variable, not an empty one.
+    assert "GIT_PROTOCOL" not in ng.ssh_command(
+        "github.com", "owner/name", "git-upload-pack", None)[1]
+
+    for host, repo, service, protocol in [
+            ("-oProxyCommand=touch /tmp/x", "owner/name", "git-upload-pack",
+             None),
+            ("-github.com", "owner/name", "git-upload-pack", None),
+            ("github.com:22", "owner/name", "git-upload-pack", None),
+            ("10.0.0.5", "owner/name", "git-upload-pack", None),
+            ("github.com", "-owner/name", "git-upload-pack", None),
+            ("github.com", "owner/na me", "git-upload-pack", None),
+            ("github.com", "owner/name'; id; '", "git-upload-pack", None),
+            ("github.com", "owner/../name", "git-upload-pack", None),
+            ("github.com", "owner/name.git", "git-upload-pack", None),
+            ("github.com", "owner/name", "git-upload-archive", None),
+            ("github.com", "owner/name", "git-upload-pack; id", None),
+            ("github.com", "owner/name", "git-upload-pack", "version=2:x"),
+            ("github.com", "owner/name", "git-upload-pack", "")]:
+        with pytest.raises(ValueError):
+            ng.ssh_command(host, repo, service, protocol)
+
+
+@pytest.mark.parametrize("values, passed", [
+    (["version=2"], "version=2"),
+    (["version=1"], "version=1"),
+    ([], None),
+    (["version=2:version=1"], None),
+    (["version=2 -oProxyCommand=x"], None),
+    (["VERSION=2"], None),
+    (["version=3"], None),
+    (["version=2", "version=2"], None),
+])
+def test_only_a_known_git_protocol_is_passed_on(values, passed):
+    headers = [("User-Agent", "git/2")] + [("Git-Protocol", v)
+                                           for v in values]
+    assert ng.git_protocol(headers) == passed
+
+
+def login_wanted(request):
+    return 401, {"WWW-Authenticate": 'Basic realm="GitHub"'}, b"no"
+
+
+def test_a_refused_ssh_is_a_refusal_that_names_both_ways_and_no_more(
+        paths, start, forge, tmp_path):
+    ng.add_repo(paths.allow, "github.com", "owner/private")
+    forge.reply = login_wanted
+    ran = tmp_path / "ran"
+
+    def ssh(host, repo, service, protocol):
+        return (["sh", "-c", f"echo x >> {ran}; "
+                 "echo 'git@github.com: Permission denied (hunter2).' >&2; "
+                 "exit 255"], {"PATH": os.environ["PATH"]})
+
+    gate = start(upstreams={"github.com": f"http://127.0.0.1:{forge.port}"},
+                 credential=lambda host, path: None, ssh=ssh)
+    url = "http://git.sticky/github.com/owner/private/"
+    response, text = ask(paths.sock, "GET",
+                         url + "info/refs?service=git-upload-pack")
+    assert response.status == 403
+    assert b"the host has no HTTPS credential and SSH was refused" in text
+    assert b"gh auth setup-git" in text
+    assert b"ssh -T git@github.com" in text
+    assert b"hunter2" not in text and b"Permission denied" not in text
+    # A POST with nothing remembered asks HTTPS first, without the body.
+    response, text = ask(paths.sock, "POST", url + "git-upload-pack",
+                         body=b"0014command=ls-refs\n0000")
+    assert response.status == 403 and b"SSH was refused" in text
+    assert [r["method"] for r in forge.seen] == ["GET", "GET"]
+    assert ran.read_text() == "x\nx\n"
+    assert gate._running == set() and gate._routes == {}
+
+    # What is not on the list never gets as far as ssh.
+    response, _ = ask(paths.sock, "GET", "http://git.sticky/github.com/"
+                      "owner/other/info/refs?service=git-upload-pack")
+    assert response.status == 403 and ran.read_text() == "x\nx\n"
+
+
+def test_without_ssh_given_a_named_upstream_is_not_reached_by_ssh(
+        paths, start, forge):
+    gate = start(upstreams={"github.com": f"http://127.0.0.1:{forge.port}"})
+    assert gate._ssh_for("github.com") is None
+    assert gate._ssh_for("gitlab.com") is ng.ssh_command
+    assert gate._ssh_for("gitlab.com:8443") is None
+
+
+def test_a_client_that_hangs_up_leaves_no_ssh_behind(
+        paths, start, forge, tmp_path):
+    ng.add_repo(paths.allow, "github.com", "owner/private")
+    forge.reply = login_wanted
+    pid = tmp_path / "pid"
+
+    def ssh(host, repo, service, protocol):
+        # Says it has nothing, then listens for ever and never answers.
+        return (["sh", "-c", f"echo $$ > {pid}; printf 0000; "
+                 "cat > /dev/null; exec sleep 600"],
+                {"PATH": os.environ["PATH"]})
+
+    gate = start(upstreams={"github.com": f"http://127.0.0.1:{forge.port}"},
+                 credential=lambda host, path: None, ssh=ssh)
+    sock = dial(paths.sock)
+    sock.sendall(b"POST http://git.sticky/github.com/owner/private/"
+                 b"git-upload-pack HTTP/1.1\r\nContent-Length: 4\r\n\r\n0000")
+    assert wait_for(lambda: len(gate._running) == 1 and pid.exists())
+    sock.close()
+
+    def dead():
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    assert wait_for(lambda: not gate._running and dead())
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("version", ["2", "0"])
+def test_a_host_with_only_an_ssh_key_clones_fetches_and_pushes(
+        paths, start, forge, forwarder, tmp_path, version):
+    """The forge wants a login over HTTPS and the host has none to give.
+    "ssh" here is the program ssh would have run at the far end, started
+    directly: what goes in and comes out of it is the same.
+
+    Real git, in both protocols it speaks, through what an agent does: a
+    clone, a fetch that takes several rounds to agree on what is shared,
+    a shallow clone, a push of its own branch, and a push that is held."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text(
+        ng.git_config(["github.com"])
+        + "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+        + "[http]\n\tpostBuffer = 65536\n[init]\n\tdefaultBranch = main\n")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+           **ng.proxy_env(forwarder)}
+
+    def git(*args, cwd=None, check=True):
+        done = subprocess.run(
+            ["git", "-c", f"protocol.version={version}", *args], cwd=cwd,
+            env=env, capture_output=True, text=True, timeout=120)
+        if check and done.returncode != 0:
+            raise AssertionError(f"git {args}: {done.stderr}")
+        return done
+
+    def commits(where, count, name):
+        for index in range(count):
+            with open(where / name, "a") as handle:
+                handle.write(f"{name} {index}\n")
+            git("add", name, cwd=where)
+            git("commit", "-q", "-m", f"{name} {index}", cwd=where)
+        return git("rev-parse", "HEAD", cwd=where).stdout.strip()
+
+    root = tmp_path / "root"
+    bare = root / "owner" / "name.git"
+    bare.mkdir(parents=True)
+    git("init", "--bare", "-q", str(bare))
+    git("symbolic-ref", "HEAD", "refs/heads/main", cwd=bare)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git("init", "-q", cwd=seed)
+    git("checkout", "-q", "-b", "main", cwd=seed, check=False)
+    commits(seed, 5, "README")
+    git("push", "-q", str(bare), "HEAD:refs/heads/main", cwd=seed)
+
+    ran = []
+
+    def ssh(host, repo, service, protocol):
+        ng.ssh_command(host, repo, service, protocol)   # the same checks
+        ran.append((service, protocol))
+        there = {"PATH": env["PATH"], "HOME": str(root),
+                 "GIT_CONFIG_NOSYSTEM": "1"}
+        if protocol:
+            there["GIT_PROTOCOL"] = protocol
+        return (["git", service[len("git-"):],
+                 str(root / (repo + ".git"))], there)
+
+    forge.reply = login_wanted
+    ng.add_repo(paths.allow, "github.com", "owner/name", write=True)
+    options = {"upstreams": {"github.com":
+                             f"http://127.0.0.1:{forge.port}"},
+               "credential": lambda host, path: None,
+               "resolver": no_lookups, "ssh": ssh}
+    gate = start(**options)
+
+    def at(ref):
+        return git("rev-parse", "-q", "--verify", ref, cwd=bare,
+                   check=False).stdout.strip()
+
+    clone = tmp_path / "clone"
+    git("clone", "-q", "https://github.com/owner/name", str(clone))
+    assert (clone / "README").read_text().endswith("README 4\n")
+    # Git knocks with an empty request that names no protocol; all else
+    # is in the one that was asked for.
+    assert {protocol for _, protocol in ran} == (
+        {"version=2", None} if version == "2" else {None})
+
+    # Both sides move on. The clone has sixty commits the forge has not,
+    # which is more than git offers in one round: it asks, is told none
+    # of them is known, and asks again - each time to a new process.
+    commits(clone, 60, "local")
+    there = commits(seed, 3, "README")
+    git("push", "-q", str(bare), "HEAD:refs/heads/main", cwd=seed)
+    del ran[:]
+    git("fetch", "-q", "origin", cwd=clone)
+    assert git("rev-parse", "origin/main", cwd=clone).stdout.strip() == there
+    assert len(ran) >= 4, ran              # info/refs, then round on round
+    # And with the gate restarted, so that nothing is remembered.
+    gate.stop()
+    gate = start(**options)
+    there = commits(seed, 1, "README")
+    git("push", "-q", str(bare), "HEAD:refs/heads/main", cwd=seed)
+    git("fetch", "-q", "origin", cwd=clone)
+    assert git("rev-parse", "origin/main", cwd=clone).stdout.strip() == there
+
+    shallow = tmp_path / "shallow"
+    git("clone", "-q", "--depth", "1", "https://github.com/owner/name",
+        str(shallow))
+    assert git("rev-list", "--count", "HEAD",
+               cwd=shallow).stdout.strip() == "1"
+    assert git("rev-parse", "HEAD", cwd=shallow).stdout.strip() == there
+    git("fetch", "-q", "--deepen", "2", cwd=shallow)
+    assert git("rev-list", "--count", "HEAD",
+               cwd=shallow).stdout.strip() == "3"
+
+    # Its own new branch goes, with a pack too big for one buffer, and
+    # is remembered as its own.
+    git("checkout", "-q", "-b", "agent", cwd=clone)
+    (clone / "big.bin").write_bytes(os.urandom(300_000))
+    git("add", "big.bin", cwd=clone)
+    git("commit", "-q", "-m", "big", cwd=clone)
+    work = git("rev-parse", "HEAD", cwd=clone).stdout.strip()
+    git("push", "origin", "agent", cwd=clone)
+    assert at("refs/heads/agent") == work
+    assert ng.created_refs(gate.created_path, "github.com",
+                           "owner/name") == {"refs/heads/agent"}
+    (clone / "more").write_text("more\n")
+    git("add", "more", cwd=clone)
+    git("commit", "-q", "-m", "more", cwd=clone)
+    git("push", "origin", "agent", cwd=clone)
+    assert at("refs/heads/agent") == git(
+        "rev-parse", "HEAD", cwd=clone).stdout.strip()
+    assert ref_denials(paths.denied) == []
+
+    # The branch that was there before it is held, in the same words as
+    # over HTTPS, and nothing changes at the far end.
+    git("checkout", "-q", "main", cwd=clone)
+    git("merge", "-q", "origin/main", "-m", "merged", cwd=clone)
+    del ran[:]
+    pushed = git("push", "origin", "main", cwd=clone, check=False)
+    assert pushed.returncode != 0
+    assert "is held for the user's approval" in pushed.stderr
+    assert "! [remote rejected]" in pushed.stderr
+    assert "main -> main (held for approval)" in pushed.stderr
+    assert at("refs/heads/main") == there
+    assert {service for service, _ in ran} == {"git-receive-pack"}
+    assert ref_denials(paths.denied) == [
+        ("github.com/owner/name:refs/heads/main", "update", "not-approved")]
+
+    # Approved, it goes the same way the branch did.
+    ng.allow_ref(paths.allow, "github.com", "owner/name", "refs/heads/main")
+    git("push", "origin", "main", cwd=clone)
+    assert at("refs/heads/main") == git(
+        "rev-parse", "HEAD", cwd=clone).stdout.strip()
+
+    # HTTPS was asked, said no, and was never sent a request's body.
+    assert forge.seen and {r["method"] for r in forge.seen} == {"GET"}
+    assert all(r["body"] == b"" for r in forge.seen)
+    assert wait_for(lambda: not gate._running)
