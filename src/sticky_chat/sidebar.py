@@ -38,6 +38,7 @@ from .util import (
     read_key,
     reset_notice,
     self_path,
+    shell_quote,
     terminal_size,
     truncate,
     visible,
@@ -215,6 +216,45 @@ def say_to(tm: Tmux, pane: str, word: str) -> None:
     tm.ok("send-keys", "-t", pane, "-l", word)
     time.sleep(0.15)                    # let the agent take the word in
     press_enter(tm, pane, word)
+
+
+# How long a restarted agent gets to put its input box up before a line
+# meant for it is given up on, and how long the box is left to settle.
+PREFILL_WAIT = 120.0
+PREFILL_SETTLE = 1.5
+
+
+def prefill(tm: Tmux, pane: str, text: str,
+            wait: float = PREFILL_WAIT) -> bool:
+    """Put `text` in the agent's input box and leave it there, unsent.
+
+    For what the agent should hear next and you should get to read first:
+    after a request is answered, which paths it now has and which it does
+    not. Typed, not sent - it is your message to send, edit or delete.
+
+    Waits for the box, because the usual moment for this is just after a
+    restart, when the pane is still a container starting and a conversation
+    being replayed. Keys sent before the box is there go to whatever is -
+    which at that moment is nothing that should have them. False if the box
+    never came.
+    """
+    until = time.monotonic() + wait
+    while True:
+        try:
+            height = int(tm.fmt(pane, "#{pane_height}") or 0)
+            lines = tm.capture(pane, 0, height - 1)
+        except (RuntimeError, ValueError):
+            return False
+        if len([line for line in lines if len(line.strip()) >= 10
+                and set(line.strip()) <= RULE_CHARS]) >= 2:
+            break                       # a rule above and a rule below
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.5)
+    time.sleep(PREFILL_SETTLE if wait else 0)
+    tm.ok("send-keys", "-X", "-t", pane, "cancel")
+    tm.ok("send-keys", "-t", pane, "-l", " ".join(text.split()))
+    return True
 
 
 def carry_on(tm: Tmux, pane: str, left: int, screen: str,
@@ -987,7 +1027,7 @@ def cmd_sidebar(args) -> int:
     # date, rather than closing tabs to get a stripe in the status line.
     tm.ok("set-option", "-w", "-t", pane, "@sticky_mark", agent.mark)
     touched = 0.0
-    asking, asked_of, asked_at = "", "", 0.0    # see `ask_line`
+    asking, opened, asked_at = "", set(), 0.0   # see `ask_line`
     spare_checked = time.monotonic()     # see `spare_sidebar`
 
     # Which conversation the agent chose for itself, where choosing it was
@@ -1229,12 +1269,21 @@ def cmd_sidebar(args) -> int:
             if time.monotonic() - asked_at >= ASK_EVERY:
                 asked_at = time.monotonic()
                 home = agent_home()
-                asking = ask_line(requests_for(home, project)) if home else ""
-                if asking and asking != asked_of:
+                waiting = requests_for(home, project) if home else []
+                asking = ask_line(waiting)
+                fresh = {request["file"] for request in waiting} - opened
+                if fresh:
+                    # The review, opened for you: once for each request and
+                    # not again, so one you put off stays put off - it is on
+                    # the row below and `C-g G` brings it back.
+                    opened |= fresh
                     tm.ok("display-message",
                           f"sticky: {agent.short} asks - {asking}"
                           .replace("#", "##"))
-                asked_of = asking
+                    tm.ok("run-shell", "-b", " ".join(shell_quote(word)
+                          for word in (self_path(), "grant", "--ask",
+                                       "--socket", tm.socket,
+                                       "--pane", pane)))
 
             # How much Claude has printed since you scrolled back. The view
             # holds still while you read, and tmux's scroll position does not

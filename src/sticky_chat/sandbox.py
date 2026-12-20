@@ -1446,19 +1446,21 @@ def with_targets(grants: list[tuple]) -> list[tuple[str, str, bool]]:
     return rows
 
 
-# How far a look for links goes before it stops and says it stopped. A
-# dataset can hold a million files and this is asked on a key.
-LINK_ENTRIES = 30000
-LINK_SECONDS = 2.0
 # More links than this into one directory, and it is the directory that is
 # offered rather than each file in it.
 LINK_FILES = 5
 
 
-def linked_places(where: str, limit: int = LINK_ENTRIES,
-                  seconds: float = LINK_SECONDS) -> tuple[list[str], bool]:
+def linked_places(where: str, progress=None) -> tuple[list[str], bool]:
     """Where the links inside `where` lead, when that is somewhere a grant
-    of it does not reach. The places, and whether the look was cut short.
+    of it does not reach. The places, and whether the look was stopped.
+
+    The whole tree, however long that takes: a list somebody is about to
+    say "all of these" to has to be all of them, and a search that gave up
+    after two seconds returned a list that looked complete and was not.
+    `progress` is called with the count as it goes, so a long look is a
+    number going up rather than a prompt that has hung, and Ctrl-C stops it
+    - which is the only way the second answer is ever true.
 
     Places and not links, because a place is what gets mounted: a link to a
     directory is that directory, a link to a file is that file, and a
@@ -1474,34 +1476,38 @@ def linked_places(where: str, limit: int = LINK_ENTRIES,
     real = os.path.realpath(where)
     if not os.path.isdir(real):
         return [], False
-    started, seen, cut = time.monotonic(), 0, False
+    seen, stopped, told = 0, False, time.monotonic()
     dirs: set[str] = set()
     files: dict[str, set[str]] = {}
     stack = [real]
-    while stack and not cut:
-        try:
-            with os.scandir(stack.pop()) as entries:
-                for entry in entries:
-                    seen += 1
-                    if seen > limit or time.monotonic() - started > seconds:
-                        cut = True
-                        break
-                    if entry.is_symlink():
-                        target = os.path.realpath(entry.path)
-                        if (not os.path.exists(target)
-                                or under(target, real) or under(target, where)
-                                or any(under(target, root) for root in
-                                       (*MUST_BIND, *MAY_BIND))):
-                            continue
-                        if os.path.isdir(target):
-                            dirs.add(target)
-                        else:
-                            files.setdefault(os.path.dirname(target),
-                                             set()).add(target)
-                    elif entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-        except OSError:
-            continue
+    try:
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as entries:
+                    for entry in entries:
+                        seen += 1
+                        if progress and time.monotonic() - told > 0.3:
+                            told = time.monotonic()
+                            progress(seen)
+                        if entry.is_symlink():
+                            target = os.path.realpath(entry.path)
+                            if (not os.path.exists(target)
+                                    or under(target, real)
+                                    or under(target, where)
+                                    or any(under(target, root) for root in
+                                           (*MUST_BIND, *MAY_BIND))):
+                                continue
+                            if os.path.isdir(target):
+                                dirs.add(target)
+                            else:
+                                files.setdefault(os.path.dirname(target),
+                                                 set()).add(target)
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+            except OSError:
+                continue
+    except KeyboardInterrupt:
+        stopped = True
     for parent, inside in files.items():
         if len(inside) > LINK_FILES and parent != "/":
             dirs.add(parent)
@@ -1510,7 +1516,7 @@ def linked_places(where: str, limit: int = LINK_ENTRIES,
     places = sorted(dirs)
     return [place for place in places
             if not any(other != place and under(place, other)
-                       for other in places)], cut
+                       for other in places)], stopped
 
 
 def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:

@@ -961,20 +961,36 @@ command, because each answer restarts the tab:
 ~/bin/sticky-request /vol/data/exp-7 /vol/envs/tea --write /vol/runs --why training data, the env, and checkpoints
 ```
 
-Nothing is granted by asking. The request shows at the foot of the sidebar
-and on the message line, and `C-g G` opens the review: every path that was
-asked for, where each really is when it is a link, and the other places that
-links inside them lead to - found before you are asked, a long list cut to
-the first few with `m` to see all of it. Above the keys it says what a yes
-costs: the tab restarts, and whatever the agent had running in it stops.
+Nothing is granted by asking. The review opens by itself in the tab the
+agent asked from, once per request, and the request stays at the foot of the
+sidebar until it is answered (`C-g G` brings the review back). It shows:
+
+- every path asked for, one row per place - a link and what it leads to on
+  the same row (`/media/default/x  = symlink to /media/internal/nvme/x`),
+  the same directory asked for under two names once, with the stronger of
+  the two permissions, and nothing that another row already covers;
+- the other places that links inside them lead to, numbered, ten at a time
+  (`m` for the next ten). The whole tree is searched, with a running count;
+  Ctrl-C stops the search and the screen then says the list may be short;
+- what a yes costs: the tab restarts, and whatever the agent had running
+  in it stops.
 
 | answer | what it lets in |
 |---|---|
-| `y` | the paths asked for, and where they really are |
-| `a` | those, and every linked place listed |
-| `r` | the paths, read-only whatever was asked |
-| `n` | nothing; the request is dropped |
+| `y` | the paths asked for, and any linked places you ticked |
+| `a` | the paths and every linked place |
+| `r` | as `y`, read-only whatever was asked |
+| `1 4 7`, `2-5` | tick or untick linked places by number |
+| `n`, `q`, Esc | nothing; the request is dropped |
 | Enter | nothing yet; it stays waiting |
+
+An answer is typed and entered, and only an exact one counts: the review
+can open while you are typing to the agent, and a sentence that begins with
+`y` is told it is not an answer.
+
+Afterwards the agent's input box is filled in, not sent, with what happened:
+which paths it now has and with what permission, which it does not, and
+that the restart stopped what it had running. It is yours to send or edit.
 
 With nothing asked, `C-g G` asks you for a path and shows the same review.
 `sticky-chat grant --approve y` is the answer without the prompt, and

@@ -982,11 +982,42 @@ def test_an_agent_asks_from_inside_and_one_key_answers(
         assert len(waiting) == 1
         request = os.path.join(home, ".sticky-requests", waiting[0])
 
-        run_sticky("grant", "--pane", pane, "--approve", "y")
+
+        def review():
+            """The floating pane the sidebar opened, once it is asking."""
+            for row in tmux("list-panes", "-t", pane, "-F",
+                            "#{pane_id} #{@sticky_role}").splitlines():
+                found, _, role = row.partition(" ")
+                if role == "note" and "answer>" in tmux(
+                        "capture-pane", "-p", "-t", found):
+                    return found
+            return ""
+
+        asking = wait_for(review, tries=60)
+        assert asking, "the review opened by itself"
+        screen = tmux("capture-pane", "-p", "-J", "-t", asking)
+        assert data in screen.replace("\n", "") \
+            and "restarts this tab" in screen
+        tmux("send-keys", "-t", asking, "-l", "yes go ahead")
+        tmux("send-keys", "-t", asking, "Enter")
+        assert wait_for(lambda: "not one of the answers" in tmux(
+            "capture-pane", "-p", "-t", asking)), "a sentence is not a yes"
+        tmux("send-keys", "-t", asking, "-l", "y")
+        tmux("send-keys", "-t", asking, "Enter")
         assert wait_for(lambda: boxes() - before - first), "restarted"
         assert "from outside" in shows(f"cat {data}/seen.txt",
                                        "from outside", "No such file")
         assert not os.path.exists(request), "and it is not asked again"
+        # The outcome is typed at the agent once its input box is up. A
+        # shell has none, so two rules are drawn to stand in for one.
+        tmux("send-keys", "-t", pane,
+             "clear; printf '%s\\n> \\n%s\\n' ──────────────── ────────────────",
+             "Enter")
+        told = wait_for(lambda: "access approved" in tmux(
+            "capture-pane", "-p", "-J", "-t", pane), tries=60)
+        assert told, tmux("capture-pane", "-p", "-t", pane)
+        assert data in tmux("capture-pane", "-p", "-J", "-t",
+                            pane).replace("\n", "")
     finally:
         tmux("kill-window", "-t", pane)
         run_sticky("grant", data, "--revoke", "--project", project,
@@ -2274,11 +2305,32 @@ class TestAGrantFollowsALink:
                           f"{base}/store"]
         assert cut is False
 
-    def test_a_look_that_runs_out_says_so(self, box, tmp_path):
+    def test_the_whole_tree_is_looked_at_and_ctrl_c_is_the_only_stop(
+            self, box, tmp_path):
+        """A list somebody says "all of these" to has to be all of them."""
         base = os.path.realpath(tmp_path)
-        for n in range(20):
-            open(f"{base}/{n}", "w").close()
-        assert box.linked_places(base, limit=5) == ([], True)
+        os.makedirs(f"{base}/granted"), os.makedirs(f"{base}/far")
+        deep = f"{base}/granted"
+        for n in range(12):
+            deep = f"{deep}/{n}"
+            os.mkdir(deep)
+            for k in range(30):
+                open(f"{deep}/f{k}", "w").close()
+        os.symlink(f"{base}/far", f"{deep}/out")
+        assert box.linked_places(f"{base}/granted") == ([f"{base}/far"],
+                                                        False)
+
+        def stop(seen):
+            raise KeyboardInterrupt
+
+        real = box.time.monotonic
+        ticks = iter(range(0, 10 ** 6, 10))
+        box.time.monotonic = lambda: next(ticks)
+        try:
+            places, stopped = box.linked_places(f"{base}/granted", stop)
+        finally:
+            box.time.monotonic = real
+        assert stopped is True
 
 
 class TestTheReview:
@@ -2303,19 +2355,125 @@ class TestTheReview:
         assert plan["rows"][0]["real"] == f"{tree}/nvme/env"
         assert plan["rows"][2]["missing"] is True
         assert plan["linked"] == [(f"{tree}/weights", False)]
-        text = "\n".join(cmds.plan_lines(plan))
-        assert f"= {tree}/nvme/env" in text
-        assert "links inside lead to 1 other place" in text
+        lines = cmds.plan_lines(plan)
+        assert (f"  read        {tree}/default/env"
+                f"  = symlink to {tree}/nvme/env") in lines, \
+            "the link and what it leads to, on one row"
+        text = "\n".join(lines)
+        assert "links inside lead to 1 other place:" in text
         assert f"{tree}/weights" in text and "(not there)" in text
 
-    def test_a_long_list_is_cut_until_it_is_asked_for(self, sticky):
+    def test_one_directory_under_two_names_is_one_row(self, sticky,
+                                                      tmp_path):
+        """What an agent asked for on the day this was written: a drive by
+        the name it is mounted under, read; a repository inside it, write;
+        and the same drive by its real name, write. One directory, the
+        stronger answer, and nothing listed twice."""
         cmds = sticky.commands
-        plan = {"rows": [], "cut": True,
-                "linked": [(f"/p/{n}", False) for n in range(20)]}
-        short = cmds.plan_lines(plan)
-        assert any("and 12 more" in line for line in short)
-        assert any("cut short" in line for line in short)
-        assert len(cmds.plan_lines(plan, everything=True)) > len(short)
+        base = os.path.realpath(tmp_path)
+        os.makedirs(f"{base}/nvme/rhodin/occlusion_ml")
+        os.makedirs(f"{base}/default")
+        os.symlink(f"{base}/nvme/rhodin", f"{base}/default/rhodin")
+        plan = cmds.grant_plan([
+            (f"{base}/default/rhodin", False),
+            (f"{base}/default/rhodin/occlusion_ml", True),
+            (f"{base}/nvme/rhodin", True)])
+        assert plan["rows"] == [{"path": f"{base}/default/rhodin",
+                                 "write": True,
+                                 "real": f"{base}/nvme/rhodin",
+                                 "missing": False}]
+
+    def test_a_weaker_answer_does_not_swallow_a_stronger_one(self, sticky,
+                                                             tmp_path):
+        cmds = sticky.commands
+        base = os.path.realpath(tmp_path)
+        os.makedirs(f"{base}/data/out")
+        plan = cmds.grant_plan([(f"{base}/data", False),
+                                (f"{base}/data/out", True)])
+        assert [(row["path"], row["write"]) for row in plan["rows"]] == [
+            (f"{base}/data", False), (f"{base}/data/out", True)]
+
+    def test_a_long_list_comes_ten_at_a_time(self, sticky):
+        cmds = sticky.commands
+        plan = {"rows": [], "stopped": False,
+                "linked": [(f"/p/{n:02}", False) for n in range(23)]}
+        first = cmds.plan_lines(plan, 0)
+        assert any("showing 1-10 of 23" in line for line in first)
+        assert any("/p/09" in line for line in first)
+        assert not any("/p/10" in line for line in first)
+        last = cmds.plan_lines(plan, 20)
+        assert any("showing 21-23 of 23" in line for line in last)
+        assert sum("/p/" in line for line in cmds.plan_lines(plan, None)) == 23
+        assert not any("stopped" in line for line in first), \
+            "nothing was cut short, so nothing says it was"
+
+    def test_links_are_ticked_by_number_and_y_takes_the_ticked(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        """Between none of the links and all of them."""
+        cmds = sticky.commands
+        base = os.path.realpath(tmp_path)
+        for name in ("asked", "l1", "l2", "l3", "l4"):
+            os.makedirs(f"{base}/{name}")
+        plan = {"rows": [{"path": f"{base}/asked", "write": True, "real": "",
+                          "missing": False}], "stopped": False,
+                "linked": [(f"{base}/l{n}", True) for n in range(1, 5)]}
+        typed = iter(["1 3", "2-4", "y"])
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", next(typed)))
+        answer, chosen = cmds.ask_review(plan, "Claude", "", True)
+        assert (answer, chosen) == ("y", {1, 2, 4}), \
+            "a number typed twice is unticked again"
+        out = capsys.readouterr().out
+        assert "  1 [x] read+write" in out and "  2 [ ] read+write" in out
+        assert "and the 3 ticked linked places" in out
+        cmds.apply_plan("/p", plan, "y", chosen)
+        assert [path for path, _ in box.granted("/p")] == [
+            f"{base}/asked", f"{base}/l1", f"{base}/l2", f"{base}/l4"]
+        cmds.apply_plan("/q", plan, "r", {3})
+        assert box.granted("/q") == [(f"{base}/asked", False),
+                                     (f"{base}/l3", False)]
+
+    def test_what_is_typed_is_numbers_or_it_is_an_answer(self, sticky):
+        numbers_in = sticky.commands.numbers_in
+        assert numbers_in("1, 3 5-7", 6) == {1, 3, 5, 6}
+        assert numbers_in("y", 6) is None and numbers_in("", 6) is None
+        assert numbers_in("3-x", 6) is None
+
+    def test_a_place_already_reached_is_not_listed_again(self, sticky,
+                                                         tmp_path):
+        """A link that leads into something else that was asked for, or
+        into another linked place, adds nothing and is not a row."""
+        cmds = sticky.commands
+        base = os.path.realpath(tmp_path)
+        for name in ("a", "b/inner", "far/deeper"):
+            os.makedirs(f"{base}/{name}")
+        os.symlink(f"{base}/b/inner", f"{base}/a/to-b")
+        os.symlink(f"{base}/far", f"{base}/a/to-far")
+        os.symlink(f"{base}/far/deeper", f"{base}/a/to-deeper")
+        plan = cmds.grant_plan([(f"{base}/a", False), (f"{base}/b", False)])
+        assert plan["linked"] == [(f"{base}/far", False)]
+
+    def test_a_search_you_stopped_says_so(self, sticky):
+        plan = {"rows": [], "stopped": True, "linked": []}
+        assert any("you stopped the search" in line
+                   for line in sticky.commands.plan_lines(plan))
+
+    def test_m_turns_the_page_and_comes_back_round(self, sticky, monkeypatch,
+                                                   capsys):
+        cmds = sticky.commands
+        plan = {"rows": [{"path": "/a", "write": False, "real": "",
+                          "missing": False}], "stopped": False,
+                "linked": [(f"/p/{n:02}", False) for n in range(15)]}
+        typed = iter(["m", "m", "a"])
+        monkeypatch.setattr(cmds.shutil, "get_terminal_size",
+                            lambda *a: os.terminal_size((100, 60)))
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", next(typed)))
+        assert cmds.ask_review(plan, "Claude", "", True) == ("a", set())
+        out = capsys.readouterr().out
+        assert "showing 1-10 of 15" in out and "showing 11-15 of 15" in out
+        assert out.count("showing 1-10 of 15") == 2, "and round again"
+        assert "a  allow them and all 15 linked places" in out
 
     def test_each_answer_lets_in_what_it_says(self, sticky, box, tree):
         cmds = sticky.commands
@@ -2336,16 +2494,18 @@ class TestTheReview:
                                                 monkeypatch, capsys):
         cmds = sticky.commands
         plan = cmds.grant_plan([(f"{tree}/default/env", True)])
-        monkeypatch.setattr("builtins.input", lambda prompt="": "a")
-        assert cmds.ask_review(plan, "Claude", "the env", True) == "a"
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", "a"))
+        assert cmds.ask_review(plan, "Claude", "the env", True)[0] == "a"
         import re
         out = " ".join(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "",
                               capsys.readouterr().out).split())
         assert "everything the agent started in it is stopped" in out
-        assert "a allow them and the 1 linked place" in out
+        assert "a allow them and all 1 linked place" in out
         assert "r allow, but read-only" in out and "(the env)" in out
-        monkeypatch.setattr("builtins.input", lambda prompt="": "")
-        assert cmds.ask_review(plan, "Claude", "", False) == "", \
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", ""))
+        assert cmds.ask_review(plan, "Claude", "", False) == ("", set()), \
             "Enter alone decides later"
         assert "restarts this tab" not in capsys.readouterr().out, \
             "and an unfenced tab has nothing to restart"
@@ -2465,3 +2625,109 @@ class TestTheHostDoesNotTrustAFencedHome:
 
         sticky.commands.tell(Tm(), "/dev/tty1", "may now reach /a/#{pid}")
         assert said[0][-1] == "sticky: may now reach /a/##{pid}"
+
+
+class TestAnsweringWithoutBeingAsked:
+    """The review opens by itself, so it can arrive under the hands of
+    somebody typing to the agent."""
+
+    PLAN = {"rows": [{"path": "/a", "write": True, "real": "",
+                      "missing": False}], "stopped": False, "linked": []}
+
+    def test_a_sentence_is_not_an_answer(self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        typed = iter(["yes please run the tests", "y"])
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", next(typed)))
+        assert cmds.ask_review(self.PLAN, "Claude", "", True)[0] == "y"
+        assert "is not one of the answers" in capsys.readouterr().out
+
+    def test_esc_and_q_cancel_the_request(self, sticky, monkeypatch):
+        cmds = sticky.commands
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("cancel", ""))
+        assert cmds.ask_review(self.PLAN, "Claude", "", True)[0] == "q"
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", "q"))
+        assert cmds.ask_review(self.PLAN, "Claude", "", True)[0] == "q"
+
+
+class TestTheAgentIsToldTheOutcome:
+
+    PLAN = {"rows": [{"path": "/data", "write": False, "real": "",
+                      "missing": False},
+                     {"path": "/runs", "write": True, "real": "",
+                      "missing": False},
+                     {"path": "/gone", "write": False, "real": "",
+                      "missing": True}],
+            "stopped": False,
+            "linked": [("/far/one", False), ("/far/two", False)]}
+
+    def test_what_it_has_and_what_it_has_not(self, sticky):
+        text = sticky.commands.outcome_text(
+            self.PLAN, [("/data", False), ("/runs", True), ("/far/one", False)],
+            "y")
+        assert "\n" not in text, "one line: it goes into an input box"
+        assert "/data (read-only)" in text and "/runs (read+write)" in text
+        assert "Not available: /gone." in text
+        assert "Not approved: 1 place" in text and "/far/two" in text
+        assert "anything you had running is stopped" in text
+
+    def test_read_only_is_said(self, sticky):
+        text = sticky.commands.outcome_text(
+            self.PLAN, [("/data", False), ("/runs", False)], "r")
+        assert "Write access was not approved" in text
+
+    def test_a_refusal_says_nothing_was_restarted(self, sticky):
+        text = sticky.commands.outcome_text(self.PLAN, [], "n")
+        assert "not approved: /data, /runs, /gone" in text
+        assert "nothing was restarted" in text
+
+    def test_it_is_typed_into_the_box_and_not_sent(self, sticky):
+        from sticky_chat.sidebar import prefill
+        rule = "\u2500" * 40
+        sent = []
+
+        class Tm:
+            def __init__(self, screens):
+                self.screens = iter(screens)
+
+            def fmt(self, pane, what):
+                return "10"
+
+            def capture(self, pane, start, end):
+                return next(self.screens)
+
+            def ok(self, *words):
+                sent.append(words)
+
+        assert prefill(Tm([["starting"], [rule, "> ", rule]]), "%1",
+                       "sticky: approved\n  /data", wait=5) is True
+        assert sent[-1] == ("send-keys", "-t", "%1", "-l",
+                            "sticky: approved /data")
+        assert not any("Enter" in words for words in sent)
+        sent.clear()
+        assert prefill(Tm([["no box here"]] * 3), "%1", "x", wait=0) is False
+        assert sent == []
+
+
+class TestTheReviewFitsItsPane:
+
+    def test_the_paths_stay_on_screen_in_a_short_pane(self, sticky,
+                                                      monkeypatch, capsys):
+        """A question whose first rows have scrolled away is a question
+        about paths nobody can see: the link list gives way, then the
+        spacing and the wording."""
+        cmds = sticky.commands
+        plan = {"rows": [{"path": "/asked/for", "write": True, "real": "",
+                          "missing": False}], "stopped": False,
+                "linked": [(f"/p/{n:02}", False) for n in range(30)]}
+        monkeypatch.setattr(cmds.shutil, "get_terminal_size",
+                            lambda *a: os.terminal_size((80, 16)))
+        monkeypatch.setattr(cmds, "prompt_line",
+                            lambda prompt, initial="": ("save", "n"))
+        cmds.ask_review(plan, "Claude", "", True)
+        out = capsys.readouterr().out
+        assert len(out.split("\n")) <= 16 + 1
+        assert "/asked/for" in out and "showing 1-3 of 30" in out
+        assert "m  show the next 3 linked places" in out

@@ -336,6 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anyway", action="store_true",
                    help="move it even if the conversation cannot be carried "
                         "over, which starts a fresh one")
+    p.add_argument("--say", help=argparse.SUPPRESS)
     p.add_argument("--again", action="store_true",
                    help="restart it behind the fence it is already in, to "
                         "pick up what the project has been granted since")

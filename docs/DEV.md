@@ -1537,6 +1537,25 @@ restart is handed to tmux as `refence --again` so a prompt pane that closes
 cannot cut it off. Live against docker: asked from inside, approved with
 `--approve y`, mounted. The review pane itself has not been opened by a key.
 
+**The review, in full.** `grant_plan` merges what was asked into one row
+per real directory (strongest mode, covered rows dropped) and
+`linked_places` walks the whole tree with a progress callback, stopped only
+by Ctrl-C. `ask_review` fits the screen to the pane (the link page shrinks
+to three, then spacing and wording), reads with `prompt_line` so Esc is a
+key, takes only exact answers, and toggles `checked` from `numbers_in`. The
+sidebar opens it (`grant --ask` via `run-shell -b`) once per request file.
+`outcome_text` is typed into the agent's box by `sidebar.prefill` - straight
+away on a refusal, and by `refence --say` after the respawn, once two rules
+are on screen. The whole chain runs in the docker integration test: asked
+from inside, opened by itself, a sentence refused, `y`, restarted, told.
+
+**Not trusting a fenced home.** The agent's home is a host directory the
+agent arranges, and the host reads and writes in it: `stays_in` and
+`write_inside` are asked first by `equip_home`, `requests_for` and
+`carry_history`; request text goes through `plain`; a grant stores its
+realpath and mounts that (`granted_rows`), so a swapped name is not followed
+at the next restart.
+
 **Whether a fence works.** `try_out` runs a tab's own line with `-it` made
 `-i` around a scratch project and wants a file back owned by you;
 `sticky-chat sandbox` runs it for every fence that is installed, answering
