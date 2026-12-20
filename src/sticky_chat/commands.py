@@ -3291,6 +3291,19 @@ def plan_items(plan: dict, held: list | tuple = ()) -> list[dict]:
     return items
 
 
+def new_first(items: list[dict]) -> list[dict]:
+    """The rows with what is to be decided on top: what was asked for, where
+    links lead, what was tried and refused - and under them what is held
+    already, which is only there to be looked at or taken back."""
+    def rank(item):
+        if item["held"]:
+            return 3
+        if item["group"].endswith(GROUP_ASKED):
+            return 0
+        return 1 if item["group"] == GROUP_LINKED else 2
+    return sorted(items, key=rank)
+
+
 def item_lines(items: list[dict], checked: set | None = None,
                start: int = 0, page: int | None = None) -> list[str]:
     """The rows, numbered through, under the heading of their group.
@@ -3371,15 +3384,24 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
         if stopped:
             warn.append(f"  {COL_PENDING}You stopped the search for links, "
                         f"so there may be more.{RESET}")
-        keys = [f"  y  apply: {len(checked)} of {len(can)} ticked",
+        held = {n for n, item in enumerate(items, 1) if item["held"]}
+        parts = [f"{len(checked - held)} new",
+                 f"{len(checked & held)} kept"]
+        if held - checked:
+            parts.append(f"{len(held - checked)} taken back")
+        keys = [f"  y  apply: {', '.join(parts)}",
                 "  a  tick everything and apply"]
         if fresh_writes:
             keys.append("  r  apply, but what is new read-only")
         keys.append("  n  refuse the request, change nothing   (Esc, q)"
                     if asked else "  n  change nothing   (Esc, q)")
-        keys.append("  number + Enter  tick or untick that row: 12 for row "
-                    "12,")
-        keys.append("                  3 11 14 for several, 2-5 for a range")
+        if tight:
+            keys.append("  number + Enter  tick or untick: 12, 3 11 14, 2-5")
+        else:
+            keys.append("  number + Enter  tick or untick that row: 12 for "
+                        "row 12,")
+            keys.append("                  3 11 14 for several, 2-5 for a "
+                        "range")
         if add:
             keys.append("  p  add a path")
         fixed = [line for line in head if line is not None] + warn + keys
@@ -3669,6 +3691,7 @@ def cmd_grant(args) -> int:
                                   + ", ".join(t for _, t, _ in wanted)
                                   + " should be reachable as it is.", 0)
             return 0
+        items = new_first(items)
         if approve:
             if not waiting:
                 say("nothing is waiting to be answered")

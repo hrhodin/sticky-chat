@@ -2455,7 +2455,7 @@ class TestTheReview:
         assert (answer, checked) == ("y", {2, 3})
         out = self.clean(capsys)
         assert "1 [x] read" in out and "3 [ ] read" in out
-        assert "y apply: 2 of 3 ticked" in out and "(the env)" in out
+        assert "y apply: 2 new, 0 kept" in out and "(the env)" in out
         done = cmds.apply_items("/p", items, checked)
         assert box.granted("/p") == [(f"{tree}/runs", True),
                                      (f"{tree}/weights", False)]
@@ -2655,6 +2655,22 @@ class TestTheHostDoesNotTrustAFencedHome:
 
         sticky.commands.tell(Tm(), "/dev/tty1", "may now reach /a/#{pid}")
         assert said[0][-1] == "sticky: may now reach /a/##{pid}"
+
+
+class TestWhatIsNewComesFirst:
+    def test_what_is_held_already_goes_under_what_is_to_be_decided(
+            self, sticky):
+        def row(group, held):
+            return {"group": group, "label": group, "held": held}
+        rows = [row("granted now", True), row("asked for", False),
+                row("reached by links inside those", False),
+                row("network: allowed now", True),
+                row("network: asked for", False),
+                row("network: tried and refused", False)]
+        assert [r["group"] for r in sticky.commands.new_first(rows)] == [
+            "asked for", "network: asked for",
+            "reached by links inside those", "network: tried and refused",
+            "granted now", "network: allowed now"]
 
 
 class TestTheAgentIsToldTheOutcome:

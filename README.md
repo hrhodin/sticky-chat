@@ -995,8 +995,6 @@ is where a project's permissions are changed, asked or not.
 
 Every row has a number and a box:
 
-- **granted now** - what the project already holds, ticked. Untick one to
-  take it back.
 - **asked for** - one row per place, ticked. A link and what it leads to
   are on the same row (`/media/default/x  = symlink to
   /media/internal/nvme/x`); the same directory asked for under two names is
@@ -1005,6 +1003,13 @@ Every row has a number and a box:
 - **reached by links inside those** - not ticked. The whole tree is
   searched, with a running count; Ctrl-C stops the search and the screen
   then says the list may be short.
+
+- **granted now** - what the project already holds, ticked, under
+  everything that is new. Untick one to take it back.
+
+What is new comes first, so `y` on the screen as it opens gives what was
+asked for and keeps the rest as it is: what is held stays held, and what
+was refused before stays refused. The `y` line counts it (`2 new, 5 kept`).
 
 Ten rows at a time, fewer in a short pane; `m` shows the next.
 
