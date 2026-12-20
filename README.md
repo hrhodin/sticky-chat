@@ -763,12 +763,17 @@ have answered once it opens on the fence the tab you pressed it in is running
 behind. `--sandbox off|docker|podman|bwrap` says it without the prompt, and
 `sticky-chat sandbox --set podman` changes the default without opening a tab.
 
-**Nothing is fenced until you say so.** The prompt *suggests* a container
-where one can be had, which is a line you can see and edit; no fence is ever
-inferred from what the machine happens to have installed. So `sticky-chat
-start`, and every tab opened without an answer on record, runs on the host
-exactly as it did before any of this existed. `sticky-chat sandbox` says
-which it is: the answer you gave, or that there is none yet.
+**Fenced by default, where a fence can be had.** Until you have answered,
+a tab opens behind the first of docker, podman that this machine can run,
+and on the host if it can run neither (it says so). `sticky-chat sandbox
+--set off` turns that off, and any other answer is remembered the same way.
+`bwrap` is never chosen for you; name it to use it.
+
+The image holds Claude Code and Codex. Neither updates itself in there;
+`sticky-chat sandbox --build` is the update, and fetches both again the
+first time it is run on a given day. The recipe follows sticky until you
+edit it: an untouched `~/.sticky/sandbox/Dockerfile` is replaced when a
+newer sticky has a newer one, an edited one is never touched.
 
 The first tab that asks a given engine for a container needs an image, and
 building one takes minutes and a base image downloaded — so it asks first,
@@ -803,15 +808,18 @@ A build that gets through `apt-get install` and then stops at `committing
 container … permission denied` is podman keeping its images in a home that is
 on a network filesystem (NFS, CephFS): it masks every mode there, a package's
 `chmod` fails against the mask, and the layer cannot be read back.
-`sticky-chat sandbox` says so on podman's line. The fix is podman's own
-setting, a store on a local disk:
+`sticky-chat sandbox` says so on podman's line, and sticky offers the fix
+before it builds: Enter moves the store to a local disk (`/var/tmp`, else
+`/tmp`). `sticky-chat sandbox --fix` does the same without a build. It
+writes the storage file podman reads, keeps a file that was there as
+`storage.conf.before-sticky`, and deletes nothing. By hand it is:
 
 ```sh
-podman system reset -f                    # empties the store in your home
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/containers"
 mkdir -p "$conf"
 printf '[storage]\ndriver = "overlay"\ngraphroot = "/var/tmp/%s-containers"\n[storage.options.overlay]\nignore_chown_errors = "true"\n' \
   "$USER" > "$conf/storage.conf"
+podman system reset -f                    # only if podman ignores the file
 ```
 
 The last line is for an account with no subuid range, which is the usual

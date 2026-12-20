@@ -1601,6 +1601,12 @@ box and setting `tested=True` is the whole of what is left to do.
 
 ## A suggestion is not a default
 
+**Superseded:** `default_fence()` is now `remembered() or suggested_fence()`
+again, on request. What made the inference a bug is handled in `fence_tab`
+(asks before a build, builds nothing without a terminal, steps aside to the
+host when the fence cannot be had). The history below is kept for why those
+guards exist.
+
 `suggested_fence` and `default_fence` are the same question asked of two
 different people, and conflating them shipped a bug worth keeping the shape
 of. `default_fence` used to infer its answer - the strongest fence this

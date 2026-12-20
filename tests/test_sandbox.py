@@ -263,8 +263,8 @@ class TestRememberingTheAnswer:
             assert "RUN echo mine" in fh.read()
 
 
-class TestNothingIsFencedUntilYouSaySo:
-    """The default is no fence, and a build is asked for.
+class TestTheDefaultFenceAsksBeforeItBuilds:
+    """The default is the strongest fence to be had, and a build is asked for.
 
     This is here because the first version of it got it wrong and shipped:
     `default_fence` inferred the answer from what the machine could run, so
@@ -298,11 +298,13 @@ class TestNothingIsFencedUntilYouSaySo:
                                 done.append(question) or answer)
         return done
 
-    def test_a_fence_that_could_be_had_is_suggested_not_taken(self, box,
+    def test_a_fence_that_could_be_had_is_the_default_until_told(self, box,
                                                               monkeypatch):
         monkeypatch.setattr(box, "unavailable", lambda fence: "")
         assert box.suggested_fence() == "docker", "there is one to be had"
-        assert box.default_fence() == "off", "and nobody has asked for it"
+        assert box.default_fence() == "docker", "fenced unless told not to"
+        box.remember("off")
+        assert box.default_fence() == "off", "and off is an answer too"
 
     def test_the_answer_on_record_is_the_default(self, box, monkeypatch):
         monkeypatch.setattr(box, "unavailable", lambda fence: "")
@@ -528,10 +530,10 @@ class TestMoreThanOneEngine:
                 self.stdout, self.returncode = out, code
 
         monkeypatch.setattr(box.sys, "platform", "linux")
-        monkeypatch.setattr(box.os, "getuid", lambda: 30414)
+        monkeypatch.setattr(box.os, "getuid", lambda: 4242)
         for out, code, want in (
-                ("         0      30414          1\n", 0, True),
-                ("         0      30414          1\n"
+                ("         0      4242          1\n", 0, True),
+                ("         0      4242          1\n"
                  "         1     100000      65536\n", 0, False),
                 ("", 125, False)):
             box._ONE_UID.clear()
@@ -2371,16 +2373,16 @@ class TestTheReview:
         stronger answer, and nothing listed twice."""
         cmds = sticky.commands
         base = os.path.realpath(tmp_path)
-        os.makedirs(f"{base}/nvme/rhodin/occlusion_ml")
+        os.makedirs(f"{base}/nvme/someone/project")
         os.makedirs(f"{base}/default")
-        os.symlink(f"{base}/nvme/rhodin", f"{base}/default/rhodin")
+        os.symlink(f"{base}/nvme/someone", f"{base}/default/someone")
         plan = cmds.grant_plan([
-            (f"{base}/default/rhodin", False),
-            (f"{base}/default/rhodin/occlusion_ml", True),
-            (f"{base}/nvme/rhodin", True)])
-        assert plan["rows"] == [{"path": f"{base}/default/rhodin",
+            (f"{base}/default/someone", False),
+            (f"{base}/default/someone/project", True),
+            (f"{base}/nvme/someone", True)])
+        assert plan["rows"] == [{"path": f"{base}/default/someone",
                                  "write": True,
-                                 "real": f"{base}/nvme/rhodin",
+                                 "real": f"{base}/nvme/someone",
                                  "missing": False}]
 
     def test_a_weaker_answer_does_not_swallow_a_stronger_one(self, sticky,
@@ -2731,3 +2733,59 @@ class TestTheReviewFitsItsPane:
         assert len(out.split("\n")) <= 16 + 1
         assert "/asked/for" in out and "showing 1-3 of 30" in out
         assert "m  show the next 3 linked places" in out
+
+
+class TestTheRecipeFollowsStickyUntilYouEditIt:
+
+    def test_an_untouched_file_is_replaced_and_an_edited_one_is_kept(
+            self, box, monkeypatch):
+        path = box.write_dockerfile()
+        assert "@openai/codex" in open(path).read(), "both agents are in"
+        monkeypatch.setattr(box, "DOCKERFILE", box.DOCKERFILE + "# newer\n")
+        box.write_dockerfile()
+        assert open(path).read().endswith("# newer\n"), "not touched: ours"
+        with open(path, "a") as fh:
+            fh.write("RUN echo mine\n")
+        monkeypatch.setattr(box, "DOCKERFILE", box.DOCKERFILE + "# newest\n")
+        box.write_dockerfile()
+        assert open(path).read().endswith("RUN echo mine\n"), "edited: yours"
+
+    def test_a_build_names_the_day_so_the_agents_are_fetched_again(
+            self, box, monkeypatch):
+        ran = []
+        monkeypatch.setattr(box.subprocess, "run", lambda command, **k:
+                            ran.append(command) or
+                            box.subprocess.CompletedProcess(command, 0))
+        assert box.build_image() == ""
+        assert f"AGENTS={box.time.strftime('%Y-%m-%d')}" in ran[0]
+
+
+class TestTheStoreIsMovedOffANetworkDrive:
+
+    def test_the_file_the_engine_reads_is_written_and_checked(
+            self, box, tmp_path, monkeypatch):
+        conf = f"{tmp_path}/xdg/containers/storage.conf"
+        target = f"{tmp_path}/local/me-containers"
+        os.makedirs(os.path.dirname(conf))
+        open(conf, "w").write("old\n")
+        monkeypatch.setattr(box, "one_uid", lambda cli="podman": True)
+
+        def place(fence):
+            text = open(conf).read()
+            return ((target if target in text else "/net/store"), conf)
+
+        monkeypatch.setattr(box, "store_place", place)
+        assert box.move_store(box.PODMAN, target) == ""
+        text = open(conf).read()
+        assert f'graphroot = "{target}"' in text
+        assert "ignore_chown_errors" in text, "one uid to map"
+        assert open(conf + ".before-sticky").read() == "old\n"
+        assert os.path.isdir(target)
+
+    def test_a_file_nobody_read_is_said(self, box, tmp_path, monkeypatch):
+        conf = f"{tmp_path}/storage.conf"
+        monkeypatch.setattr(box, "one_uid", lambda cli="podman": False)
+        monkeypatch.setattr(box, "store_place",
+                            lambda fence: ("/net/store", conf))
+        assert "system reset" in box.move_store(box.PODMAN,
+                                                f"{tmp_path}/t")

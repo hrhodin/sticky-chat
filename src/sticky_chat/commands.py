@@ -83,6 +83,9 @@ from .sandbox import (
     remember,
     revoke,
     store_notes,
+    store_on_network,
+    store_target,
+    move_store,
     remembered,
     requests_for,
     runs_in_image,
@@ -2506,6 +2509,8 @@ def fence_tab(command: str, project: str, agent: Agent, args,
     # image it runs - and neither is a tab whose image is already built.
     unbuilt = (fence.uses_image and not asked
                and not image_built(image, fence.cli))
+    if fence.uses_image and not image_built(image, fence.cli):
+        offer_store_fix(fence)
     if unbuilt and ask(f"sticky: {fence.name} has no {image} yet. Build it "
                        f"now? (a few minutes, and a base image to "
                        f"download)", "y/n") != "y":
@@ -2521,6 +2526,33 @@ def fence_tab(command: str, project: str, agent: Agent, args,
         if problem:
             die(problem)
     return refence(command, fence, project, agent, image, extra)
+
+
+def offer_store_fix(fence, asked: bool = False) -> str:
+    """Before a build: if the engine keeps its images on a network drive,
+    where builds fail, offer to keep them on a local disk instead.
+
+    Asked, because it writes a file in your configuration; Enter means yes,
+    because the build about to start cannot work otherwise. `asked` is
+    `sandbox --fix`, which is the yes already. What went wrong, or "".
+    """
+    kind = store_on_network(fence)
+    if not kind:
+        return ("nothing to fix: the image store is not on a network "
+                "filesystem") if asked else ""
+    target = store_target()
+    if not target:
+        return move_store(fence)
+    if not asked and ask(
+            f"sticky: {fence.cli} keeps its images on a network filesystem "
+            f"({kind}), where builds fail. Keep them in {target} instead?",
+            "y/n") != "y":
+        return ""
+    problem = move_store(fence, target)
+    print(f"sticky: {problem}" if problem else
+          f"sticky: {fence.cli} now keeps its images in {target}",
+          file=sys.stderr)
+    return problem
 
 
 # How long to wait for a container to go before respawning the pane over it,
@@ -3597,10 +3629,17 @@ def cmd_sandbox(args) -> int:
         if why:
             die(why)
         image = args.sandbox_image or DEFAULT_IMAGE
+        offer_store_fix(fence)
         problem = build_image(image, fence.cli)
         if problem:
             die(problem)
         print(f"sticky: built {image} for {fence.cli}")
+        return 0
+    if getattr(args, "fix", False):
+        fence = engine_named("")
+        problem = offer_store_fix(fence, asked=True)
+        if problem:
+            die(problem)
         return 0
 
     image = args.sandbox_image or DEFAULT_IMAGE

@@ -98,6 +98,8 @@ from __future__ import annotations
 
 import glob
 import json
+import hashlib
+import pwd
 import os
 import shlex
 import shutil
@@ -233,7 +235,13 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
         ca-certificates curl git less procps ripgrep python3 python3-venv \\
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code
+# The agents. They do not update themselves in here (see the end of this
+# file), so the image is the version, and `sticky-chat sandbox --build` is
+# the update: it passes today's date as AGENTS, which makes these two steps
+# run again while everything above comes from the cache.
+ARG AGENTS=0
+RUN echo "agents as of $AGENTS" && npm install -g @anthropic-ai/claude-code
+RUN echo "agents as of $AGENTS" && npm install -g @openai/codex
 
 # The user the agent runs as: you, by number. A container writing into the
 # bind-mounted project as anybody else leaves you files you cannot edit, and
@@ -638,12 +646,7 @@ def suggested_fence() -> str:
     """What the prompt puts on its line when nobody has chosen yet: the
     strongest fence this machine can actually run.
 
-    A suggestion, not a default, and the difference is the whole reason this
-    is its own function. On a line you can see and edit it is sticky saying
-    "a container is available here"; taken as a default by a tab opening from
-    the command line it was a base image being pulled and an image built for
-    minutes on a machine that had asked for none of it. What an unasked tab
-    gets is `default_fence`, and that is no fence at all.
+    Also what `default_fence` falls back on, so an unasked tab gets it too.
 
     The first engine in the table that this machine can run, which on a
     machine with both is docker - not because it is better but because it was
@@ -669,22 +672,21 @@ def suggested_fence() -> str:
 
 def default_fence() -> str:
     """What a tab opens behind when nobody is asked: the answer on record,
-    and otherwise nothing.
+    and otherwise the strongest fence this machine can run.
 
-    This used to infer one, and the inference was wrong in the way that
-    matters. `sticky-chat start` on a machine with a container engine running
-    began pulling a base image and building an image nobody had asked for -
-    minutes of it, before the first tab came up, on the strength of docker
-    merely being installed. A fence changes what the agent can reach and
-    costs an image to keep working: that is a decision, and a decision wants
-    somebody to have made it.
+    Fenced unless you said otherwise, because an agent that skips its
+    permission prompts on a machine that could have fenced it should not be
+    loose for want of a setting. `sticky-chat sandbox --set off` is the
+    answer on record that turns it off.
 
-    So the only default is one that was given - the prompt's `sandbox>` line,
-    `--sandbox` on a command line, or `sticky-chat sandbox --set`. Until then
-    tabs run on the host exactly as they did before any of this existed, and
-    `suggested_fence` is what the prompt offers while you decide.
+    This inferred once before and was taken back, for what it did rather
+    than what it chose: `sticky-chat start` on a machine with docker up
+    went away for minutes building an image without a word. That is dealt
+    with where it happened - `fence_tab` asks before it builds, builds
+    nothing where there is nobody to ask, and opens the tab unfenced, saying
+    so, when the fence cannot be had.
     """
-    return remembered() or OFF.name
+    return remembered() or suggested_fence()
 
 
 def engine_named(name: str = "") -> Fence | None:
@@ -717,18 +719,46 @@ def dockerfile_path() -> str:
     return os.path.join(sandbox_dir(), "Dockerfile")
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def write_dockerfile() -> str:
     """Put the Dockerfile in place if it is not there, and say where it is.
 
-    Never overwritten. The point of it being a file on disk rather than a
-    string in here is that you can add your toolchain to it, and a build
-    that quietly reverted your edits would be worse than no file at all.
+    Yours once you have edited it, and never overwritten then: the point of
+    it being a file on disk rather than a string in here is that you can add
+    your toolchain to it, and a build that quietly reverted your edits would
+    be worse than no file at all.
+
+    One you have not touched is still sticky's, and follows it: what was
+    written is remembered by its digest beside the file, and a file that
+    still has that digest is replaced when a newer sticky has a newer
+    recipe. That is how an agent added to the image reaches a machine that
+    built its first image last month. A file from before the digest was kept
+    has none and is left alone.
     """
     path = dockerfile_path()
-    if not os.path.exists(path):
-        os.makedirs(sandbox_dir(), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(DOCKERFILE)
+    mark = path + ".written"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            there = fh.read()
+    except OSError:
+        there = None
+    if there is not None:
+        try:
+            with open(mark, encoding="utf-8") as fh:
+                written = fh.read().strip()
+        except OSError:
+            written = ""
+        if not written or _digest(there) != written \
+                or written == _digest(DOCKERFILE):
+            return path
+    os.makedirs(sandbox_dir(), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(DOCKERFILE)
+    with open(mark, "w", encoding="utf-8") as fh:
+        fh.write(_digest(DOCKERFILE) + "\n")
     return path
 
 
@@ -801,9 +831,13 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     told to run as.
     """
     path = write_dockerfile()
+    # The date, so that the agents are fetched again by the first build of a
+    # day and come from the cache for the rest of it. A Dockerfile without
+    # the argument is told about one it does not use, which is a warning.
     command = [cli, "build", "-t", image, "-f", path,
                "--build-arg", f"UID={os.getuid()}",
-               "--build-arg", f"GID={os.getgid()}"]
+               "--build-arg", f"GID={os.getgid()}",
+               "--build-arg", f"AGENTS={time.strftime('%Y-%m-%d')}"]
     base = host_base()
     if base:
         command += ["--build-arg", f"BASE={base}"]
@@ -1893,6 +1927,99 @@ def what_to_do(fence: Fence, why: str) -> str:
     return ""
 
 
+def store_place(fence: Fence) -> tuple[str, str]:
+    """Where a rootless engine keeps its images, and the file that says so.
+
+    The file podman itself says it reads, because it is not always under
+    ~/.config: a site that sets XDG_CONFIG_HOME moves it, and a setting
+    written to the usual place is then a setting nobody reads. Two empty
+    strings when the engine cannot be asked.
+    """
+    try:
+        done = subprocess.run(
+            [fence.cli, "info", "--format",
+             "{{.Store.GraphRoot}}\t{{.Store.ConfigFile}}"],
+            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    last = ((done.stdout or "").strip().splitlines()[-1:] or [""])[0]
+    root, _, conf = last.partition("\t")
+    root = root.strip()
+    if done.returncode or not root.startswith("/"):
+        return "", ""
+    return root, conf.strip() or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME")
+        or os.path.expanduser("~/.config"), "containers", "storage.conf")
+
+
+# Where an image store is moved to, first that is a local disk with room.
+STORE_HOMES = ("/var/tmp", "/tmp")
+
+
+def store_on_network(fence: Fence) -> str:
+    """The kind of network filesystem this engine's store is on, or ""."""
+    if not fence.keep_id or sys.platform != "linux":
+        return ""
+    root, _ = store_place(fence)
+    kind = filesystem_of(root) if root else ""
+    return kind if kind in NETWORK_FS else ""
+
+
+def store_target() -> str:
+    """A local directory to keep images in, or "" if there is none."""
+    name = f"{pwd.getpwuid(os.getuid()).pw_name}-containers"
+    for home in STORE_HOMES:
+        try:
+            if (os.path.isdir(home) and os.access(home, os.W_OK)
+                    and filesystem_of(home) not in NETWORK_FS
+                    and shutil.disk_usage(home).free > 3 * 1024 ** 3):
+                return os.path.join(home, name)
+        except OSError:
+            continue
+    return ""
+
+
+def move_store(fence: Fence, target: str = "") -> str:
+    """Point a rootless engine's image store at a local disk. "" if it
+    worked, and otherwise what went wrong.
+
+    Writes the storage file the engine reads - the one it named, kept as
+    `.before-sticky` if there was one - and then asks the engine where its
+    store is, which is the only proof that the file was read. Nothing is
+    deleted: images in the old store stay where they are, unused.
+
+    `ignore_chown_errors` goes in when the account has one uid to map,
+    because a base image cannot be unpacked without it there: its files
+    belong to a dozen ids and there is one to give them.
+    """
+    root, conf = store_place(fence)
+    if not root:
+        return f"{fence.cli} would not say where its store is"
+    target = target or store_target()
+    if not target:
+        return ("no local disk with 3 GB free was found in "
+                + " or ".join(STORE_HOMES))
+    text = f'[storage]\ndriver = "overlay"\ngraphroot = "{target}"\n'
+    if one_uid(fence.cli):
+        text += '[storage.options.overlay]\nignore_chown_errors = "true"\n'
+    try:
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        os.makedirs(os.path.dirname(conf), exist_ok=True)
+        if os.path.exists(conf) and not os.path.exists(
+                conf + ".before-sticky"):
+            os.replace(conf, conf + ".before-sticky")
+        with open(conf, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as exc:
+        return str(exc)
+    now, _ = store_place(fence)
+    if os.path.realpath(now or "/") != os.path.realpath(target):
+        return (f"{conf} was written, but {fence.cli} still reports its "
+                f"store at {now or 'nowhere'}; `{fence.cli} system reset` "
+                f"empties the old store and makes it read the file again")
+    return ""
+
+
 def store_notes(fence: Fence) -> list[str]:
     """What is worth knowing about where a rootless engine keeps its images.
 
@@ -1902,21 +2029,8 @@ def store_notes(fence: Fence) -> list[str]:
     """
     if not fence.keep_id or sys.platform != "linux":
         return []
-    try:
-        done = subprocess.run(
-            [fence.cli, "info", "--format",
-             "{{.Store.GraphRoot}}\t{{.Store.ConfigFile}}"],
-            capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    last = ((done.stdout or "").strip().splitlines()[-1:] or [""])[0]
-    root, _, conf = last.partition("\t")
-    # The file podman itself says it reads, because it is not always under
-    # ~/.config: a site that sets XDG_CONFIG_HOME moves it, and a setting
-    # written to the usual place is then a setting nobody reads.
-    root, conf = root.strip(), (conf.strip()
-                                or "~/.config/containers/storage.conf")
-    if done.returncode or not root.startswith("/"):
+    root, conf = store_place(fence)
+    if not root:
         return []
     notes = []
     kind = filesystem_of(root)
@@ -1926,8 +2040,8 @@ def store_notes(fence: Fence) -> list[str]:
         # on such a store, a package's `chmod 2775` fails against that, and
         # the directory it leaves cannot be read back.
         notes.append(f"the image store is on a network filesystem ({kind}, "
-                     f"{root}), where builds fail; set graphroot in {conf} "
-                     f"to a local disk")
+                     f"{root}), where builds fail; `sticky-chat sandbox "
+                     f"--fix` moves it to a local disk")
     try:
         probe = root
         while probe != "/" and not os.path.exists(probe):

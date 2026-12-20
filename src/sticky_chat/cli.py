@@ -375,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--build", metavar="HOW", nargs="?", const="",
                    help="build the container image tabs run in, for the "
                         "engine named or the one new tabs open in")
+    p.add_argument("--fix", action="store_true",
+                   help="move a rootless engine's image store off a "
+                        "network filesystem, where builds fail")
     p.add_argument("--set", metavar="HOW",
                    help=f"what new tabs default to: {fence_choices()}")
     p.add_argument("--sandbox-image", metavar="IMAGE",
