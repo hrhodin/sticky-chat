@@ -312,16 +312,17 @@ class Fence:
 OFF = Fence(
     name="off",
     label="no fence",
-    blurb="no protection: the agent can reach every file you can",
+    blurb="no protection: the agent can access every file your account "
+          "can",
 )
 
 DOCKER = Fence(
     name="docker",
     label="container",
-    blurb="a container: the agent sees only this project",
-    costs="needs an image, built once (a few minutes); the tools your "
-          "project needs go in the Dockerfile; you sign in to the agent "
-          "once inside",
+    blurb="container: the agent can access only this project",
+    costs="requires an image, built once (takes a few minutes); tools "
+          "required by your project must be added to the Dockerfile; the "
+          "agent must be signed in once inside the container",
     needs="docker",
     cli="docker",
     down="the docker daemon is not running",
@@ -335,12 +336,12 @@ PODMAN = Fence(
     # Said whole, and not as "the same as docker": on a machine with no
     # docker the row above this one is a grey line, and a description that
     # leans on it describes nothing. What the two share is a note at the end.
-    blurb="a container: the agent sees only this project (like docker, "
-          "but needs no daemon)",
-    costs="needs an image, built once (a few minutes); the tools your "
-          "project needs go in the Dockerfile; you sign in to the agent "
-          "once inside (docker's image does not count: podman builds its "
-          "own)",
+    blurb="container: the agent can access only this project (like docker, "
+          "but without a daemon)",
+    costs="requires an image, built once (takes a few minutes); tools "
+          "required by your project must be added to the Dockerfile; the "
+          "agent must be signed in once inside the container (images are "
+          "not shared with docker)",
     needs="podman",
     cli="podman",
     down="podman is not running; on macOS or Windows: podman machine start",
@@ -357,9 +358,9 @@ PODMAN = Fence(
 BWRAP = Fence(
     name="bwrap",
     label="Linux namespaces",
-    blurb="the agent sees this project and the system's installed tools, "
-          "not your home",
-    costs="nothing to build; Linux only",
+    blurb="namespace: the agent can access this project and the system's "
+          "installed tools, but not your home directory",
+    costs="no image required; Linux only",
     needs="bwrap",
     follows=0,                  # nothing: `--` and the marker end the line
     tested=False,
@@ -381,10 +382,10 @@ FENCES = (OFF, DOCKER, PODMAN, BWRAP)
 # of the answer the row has no room for and the half somebody choosing a
 # container at a prompt has no other way of learning before it starts.
 FENCE_NOTES = (
-    "no fence limits the network: the agent can send out anything it can "
-    "read",
-    "to let the agent reach another folder: sticky-chat grant PATH (add "
-    "--write to allow writing)",
+    "no sandbox restricts network access: the agent could send out "
+    "anything it can read",
+    "to give the agent access to another folder: sticky-chat grant PATH "
+    "(add --write to permit writing)",
 )
 
 
@@ -1421,17 +1422,17 @@ def store_notes(fence: Fence) -> list[str]:
         # then could not commit the layer - podman masks every mode to 700
         # on such a store, a package's `chmod 2775` fails against that, and
         # the directory it leaves cannot be read back.
-        notes.append(f"its images are kept on a network filesystem ({kind}, "
-                     f"{root}), where building one fails: point graphroot "
-                     f"in {conf} at a local disk")
+        notes.append(f"the image store is on a network filesystem ({kind}, "
+                     f"{root}), where builds fail; set graphroot in {conf} "
+                     f"to a local disk")
     try:
         probe = root
         while probe != "/" and not os.path.exists(probe):
             probe = os.path.dirname(probe)
         free = shutil.disk_usage(probe).free
         if free < 3 * 1024 ** 3:
-            notes.append(f"{free / 1024 ** 3:.1f} GB free where its images "
-                         f"go ({root}), and the image is about 1 GB")
+            notes.append(f"only {free / 1024 ** 3:.1f} GB free at the image "
+                         f"store ({root}); the image requires about 1 GB")
     except OSError:
         pass
     return notes

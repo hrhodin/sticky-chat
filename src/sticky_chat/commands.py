@@ -3194,12 +3194,12 @@ def cmd_sandbox(args) -> int:
     # is named so that turning a fence on is a line to copy rather than a
     # thing to look up.
     suggested = "" if remembered() else suggested_fence()
-    said = (f"new tabs open on {remembered()}" if remembered() else
-            "nothing chosen yet, so new tabs run on the host")
+    said = (f"default for new tabs: {remembered()}" if remembered() else
+            "no default chosen; new tabs run without a sandbox")
     print(f"{BOLD}sandbox{RESET}  {DIM}{said}{RESET}")
     if suggested and suggested != OFF.name:
-        print(f"         {DIM}{suggested} is ready here: sticky-chat "
-              f"sandbox --set {suggested}{RESET}")
+        print(f"         {DIM}{suggested} is available; to make it the "
+              f"default: sticky-chat sandbox --set {suggested}{RESET}")
     print()
     for fence in FENCES:
         why = unavailable(fence)
@@ -3228,13 +3228,13 @@ def cmd_sandbox(args) -> int:
             print(f"  {fence.name:<8} {fence.blurb}")
             continue
         width = max(40, terminal_width() - 12)
-        state = "ready" if fence.tested else "ready, but never tested"
+        state = "ready" if fence.tested else "ready (not yet verified)"
         built = not fence.uses_image or image_built(image, fence.cli)
         if fence.uses_image:
             # Asked of this engine and not of the machine: each keeps its
             # own store, so one's answer says nothing about the other's.
             state += ", image built" if built else (
-                f", image not built yet: sticky-chat sandbox --build "
+                f", image not built; run: sticky-chat sandbox --build "
                 f"{fence.name}")
         print(f"  {fence.name:<8} {fence.blurb}")
         print(f"  {'':<8} {state}")
@@ -3248,8 +3248,9 @@ def cmd_sandbox(args) -> int:
                 print(f"  {'':<8} {line}")
         notes = store_notes(fence)
         if fence.keep_id and one_uid(fence.cli):
-            notes.insert(0, "the agent runs as root inside, which is you "
-                            "outside (this account has one uid)")
+            notes.insert(0, "the agent runs as root inside the container, "
+                            "which corresponds to your own account on the "
+                            "host (this account has a single uid)")
         for note in [*notes, fence.costs]:
             for line in wrap(note, width, 3) if note else []:
                 print(f"  {'':<8} {DIM}{line}{RESET}")
