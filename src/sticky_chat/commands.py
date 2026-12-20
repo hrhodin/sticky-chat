@@ -69,6 +69,7 @@ from .sandbox import (
     image_built,
     inner_command,
     make_home,
+    one_uid,
     refence,
     rejoin,
     remember,
@@ -3106,6 +3107,8 @@ def cmd_sandbox(args) -> int:
             # down answers an `image ls` with a timeout rather than a no.
             state += (f", {image} built" if image_built(image, fence.cli)
                       else f", {image} not built yet")
+            if fence.keep_id and one_uid(fence.cli):
+                state += ", one uid: the agent is root in there, and you out here"
         # "ready" of a fence nobody has run would be the wrong half of the
         # truth: this machine can start it, and nobody has watched it work.
         label = fence.label if fence.tested else f"{fence.label}, untested"

@@ -224,9 +224,15 @@ RUN npm install -g @anthropic-ai/claude-code
 # name behind it is an error rather than an answer.
 ARG UID=1000
 ARG GID=1000
+#
+# The chown is allowed to fail. A rootless podman with no /etc/subuid ranges
+# has one uid to give - yours, which is root in here - and handing a
+# directory to a number it cannot map is "Invalid argument". Nothing is lost
+# by that: the tab mounts its own directory over /home/agent, and on such a
+# machine the agent runs as this root, which outside is you.
 RUN groupadd -g $GID agent 2>/dev/null || true \\
     && useradd -u $UID -g $GID -d /home/agent -s /bin/bash agent \\
-    && mkdir -p /home/agent && chown $UID:$GID /home/agent
+    && mkdir -p /home/agent && (chown $UID:$GID /home/agent || true)
 ENV HOME=/home/agent
 # The image is the version. An agent that updated itself inside a container
 # that is thrown away at exit has updated nothing.
@@ -513,6 +519,47 @@ def namespaces_refused() -> str:
         return said
 
 
+# The third question, and only rootless podman on Linux has to be asked it:
+# how many uids does this account have to give a container? Normally 65537 -
+# your own and the subuid range `useradd` wrote into /etc/subuid - and
+# `keep-id` spends them putting you at your own number. A managed machine
+# whose accounts come from a directory often has no range at all, and then
+# the map is one line long: container root is you, and there is nobody else.
+# `keep-id:uid=` cannot be had there, and does not need to be - see
+# `container_command`.
+#
+# Asked of podman rather than read out of /etc/subuid, because ranges can
+# come from a directory service too and the map podman would actually use is
+# the only answer that counts. Kept per cli like the daemon's.
+_ONE_UID: dict[str, bool] = {}
+_COUNTING = threading.Lock()
+
+
+def one_uid(cli: str = "podman") -> bool:
+    """Whether a rootless `cli` here maps your uid and no other.
+
+    False wherever the question does not arise: off Linux the engine is in a
+    virtual machine with an account of its own, root has every uid already,
+    and an engine that will not answer is not one a tab is about to use.
+    """
+    if sys.platform != "linux" or not os.getuid():
+        return False
+    with _COUNTING:
+        if cli not in _ONE_UID:
+            try:
+                done = subprocess.run(
+                    [cli, "unshare", "cat", "/proc/self/uid_map"],
+                    capture_output=True, text=True, timeout=20)
+                rows = [line.split() for line in done.stdout.splitlines()
+                        if line.strip()]
+                _ONE_UID[cli] = (done.returncode == 0 and bool(rows)
+                                 and sum(int(row[2]) for row in rows) == 1)
+            except (OSError, ValueError, IndexError,
+                    subprocess.SubprocessError):
+                _ONE_UID[cli] = False
+        return _ONE_UID[cli]
+
+
 def warm_up() -> None:
     """Start finding out what this machine can run, and do not wait for it.
 
@@ -795,6 +842,15 @@ def container_command(command: str, project: str, agent: Agent,
     should see rather than hoping the two agree. Skipped when you are root,
     where there is no namespace to undo and podman calls it an error.
 
+    Neither of the two, and `-e IS_SANDBOX=1` instead, where `one_uid` says
+    the account has no subuid range. `keep-id` needs a range to move you
+    out of the way of root, and a machine without one has a map of a single
+    line: root inside is you outside, so running as root *is* running as
+    you, and what the agent writes into the project comes back yours. Seen
+    on a managed Ubuntu 24.04 with podman 4: `id` said 0 inside and the file
+    it touched was the user's own outside. What nobody has yet watched there
+    is a whole tab.
+
     Then the agent's own environment by name, so a variable the pane was
     given - which conversation this is, which key sticky has taken - reaches
     the agent through the container rather than stopping at it. By name on
@@ -810,10 +866,18 @@ def container_command(command: str, project: str, agent: Agent,
         "-w", here,
         "-v", f"{home}:{CONTAINER_HOME}{label}",
         "-e", f"HOME={CONTAINER_HOME}",
-        "--user", f"{os.getuid()}:{os.getgid()}",
     ]
-    if fence.keep_id and os.getuid():
-        args += ["--userns", f"keep-id:uid={os.getuid()},gid={os.getgid()}"]
+    if fence.keep_id and one_uid(fence.cli):
+        # No `--user` and no `keep-id`: the container's root is the only
+        # account there is, and it is you. `IS_SANDBOX` is how Claude Code is
+        # told that this root is a fenced one, which is the condition it
+        # puts on skipping permission prompts as root.
+        args += ["-e", "IS_SANDBOX=1"]
+    else:
+        args += ["--user", f"{os.getuid()}:{os.getgid()}"]
+        if fence.keep_id and os.getuid():
+            args += ["--userns",
+                     f"keep-id:uid={os.getuid()},gid={os.getgid()}"]
     # By name, with no value: the engine takes these from the pane's own
     # environment, which is where tmux put them when the tab was opened.
     for name in ("TERM", "COLORTERM", "LANG", "LC_ALL",

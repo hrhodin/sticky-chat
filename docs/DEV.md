@@ -1468,6 +1468,12 @@ whose gid is not the one the image's `agent` was built with; skipped when
 engine is in a VM and virtiofs hands files back owned by you whatever the
 container thought; on Linux the same flag needs the subuid ranges `useradd`
 writes into `/etc/subuid`, without which podman runs and `keep-id` does not.
+`one_uid` asks podman for the map it would use (`podman unshare cat
+/proc/self/uid_map`) and, when it is a single line of a single id, the line
+carries neither `--user` nor `--userns` but `-e IS_SANDBOX=1`: container root
+is you, so root is who the agent runs as. Seen on Ubuntu 24.04 as far as `id`
+and a touched file; a whole tab there has not been watched yet. The
+Dockerfile's `chown` is allowed to fail for the same machine.
 Everything else was checked and is the same on both: `-e NAME` with no value, absent variables dropped
 silently, `--init`, `--label`, `--filter label=`, a local short tag resolving
 locally, and a client that forwards a signal to its container.

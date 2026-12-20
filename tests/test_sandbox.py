@@ -477,6 +477,61 @@ class TestMoreThanOneEngine:
         line = box.container_command("claude", "/p", sticky.CLAUDE, box.PODMAN)
         assert "--userns" not in shlex.split(line)
 
+    def test_an_account_with_one_uid_runs_as_the_containers_root(
+            self, box, sticky, monkeypatch):
+        """A managed Linux box with no /etc/subuid range for you: podman's
+        map is one line, container root is you and there is nobody else to
+        be. `keep-id` cannot be had there and `--user <you>` would name a
+        number that is not mapped, so neither is said - and the agent is told
+        the root it finds itself as is a fenced one, which is what Claude
+        Code asks before it will skip permission prompts as root."""
+        monkeypatch.setattr(box, "one_uid", lambda cli="podman": True)
+        line = box.container_command(
+            "claude --dangerously-skip-permissions", "/p", sticky.CLAUDE,
+            box.PODMAN)
+        words = shlex.split(line)
+        assert "--user" not in words and "--userns" not in words
+        assert "IS_SANDBOX=1" in words
+        assert box.fenced_by(line) == "podman"
+        assert box.inner_command(line) == \
+            "claude --dangerously-skip-permissions"
+
+    def test_docker_is_never_asked_how_many_uids_it_has(self, box, sticky,
+                                                        monkeypatch):
+        """Its daemon is root and obeys `--user`; the question is podman's."""
+        monkeypatch.setattr(box, "one_uid", lambda cli="podman": True)
+        words = shlex.split(box.container_command("claude", "/p",
+                                                  sticky.CLAUDE, box.DOCKER))
+        assert "--user" in words and "IS_SANDBOX=1" not in words
+
+    def test_one_uid_is_read_off_the_map_podman_would_use(self, box,
+                                                          monkeypatch):
+        """Not out of /etc/subuid: ranges can come from a directory, and the
+        map is the answer that counts. One line of one id is the case; the
+        usual two lines are not, and neither is an engine that says nothing."""
+        class Done:
+            def __init__(self, out, code=0):
+                self.stdout, self.returncode = out, code
+
+        monkeypatch.setattr(box.sys, "platform", "linux")
+        monkeypatch.setattr(box.os, "getuid", lambda: 30414)
+        for out, code, want in (
+                ("         0      30414          1\n", 0, True),
+                ("         0      30414          1\n"
+                 "         1     100000      65536\n", 0, False),
+                ("", 125, False)):
+            box._ONE_UID.clear()
+            monkeypatch.setattr(box.subprocess, "run",
+                                lambda *a, _o=out, _c=code, **k: Done(_o, _c))
+            assert box.one_uid("podman") is want
+        box._ONE_UID.clear()
+
+    def test_the_image_builds_where_a_uid_cannot_be_given_away(self, box):
+        """With one uid, `chown <you>` inside the build is a number that is
+        not mapped and fails; a build that ended there would end a fence that
+        otherwise works."""
+        assert "(chown $UID:$GID /home/agent || true)" in box.DOCKERFILE
+
     def test_a_podman_line_reads_back_like_any_other(self, box, sticky):
         """The marker carries the fence's name, so the pane knows which box it
         is in and `C-g b` knows what it is taking off."""

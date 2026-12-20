@@ -213,6 +213,7 @@ from .sandbox import (
     image_built,
     inner_command,
     make_home,
+    one_uid,
     real_home,
     refence,
     rejoin,

@@ -903,8 +903,15 @@ cannot edit, while not asking would hand the agent root — which Claude Code
 will not skip permission prompts as. sticky adds
 `--userns=keep-id:uid=…,gid=…`, which maps you to you, and the tab then runs
 as your own uid with the project writable and owned by you. On Linux that
-flag needs the subuid ranges `useradd` normally writes into `/etc/subuid`; a
-machine without them has a podman that runs and a `keep-id` that does not. On
+flag needs the subuid ranges `useradd` normally writes into `/etc/subuid`. A
+machine without them — a managed box whose accounts come from a directory —
+has one uid to give a container, yours, and there it is the container's root:
+sticky notices, drops both flags and runs the agent as that root with
+`IS_SANDBOX=1`, which is what Claude Code asks before it skips permission
+prompts as root. What the agent writes is still yours outside, and
+`sticky-chat sandbox` says "one uid" on podman's line when this is the case.
+An image built before this needs its Dockerfile's last `chown` allowed to
+fail — delete `~/.sticky/sandbox/Dockerfile` and it is rewritten. On
 macOS podman needs its virtual machine up (`podman machine init`, `podman
 machine start`) and shares `/Users`, `/private` and `/var/folders` with it,
 which covers where projects live. A fence whose engine is not answering says
