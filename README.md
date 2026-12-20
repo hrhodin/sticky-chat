@@ -1010,7 +1010,7 @@ Ten rows at a time, fewer in a short pane; `m` shows the next.
 
 | answer | what it does |
 |---|---|
-| `1 4 7`, `2-5` | tick or untick rows by number |
+| a number, then Enter | tick or untick that row: `12` for row 12, `3 11 14` for several, `2-5` for a range |
 | `y` | apply what is ticked |
 | `a` | tick everything and apply |
 | `r` | apply, with what is new read-only |

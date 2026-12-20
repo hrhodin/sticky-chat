@@ -3377,7 +3377,9 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
             keys.append("  r  apply, but what is new read-only")
         keys.append("  n  refuse the request, change nothing   (Esc, q)"
                     if asked else "  n  change nothing   (Esc, q)")
-        keys.append("  1 2 3  tick or untick by number (also 2-5)")
+        keys.append("  number + Enter  tick or untick that row: 12 for row "
+                    "12,")
+        keys.append("                  3 11 14 for several, 2-5 for a range")
         if add:
             keys.append("  p  add a path")
         fixed = [line for line in head if line is not None] + warn + keys

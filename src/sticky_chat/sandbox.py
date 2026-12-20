@@ -1916,8 +1916,12 @@ NET_GITCONFIG = "/etc/gitconfig"
 # talking to the other's servers, and one running a local model has none
 # talking to either.
 AGENT_HOSTS = {
-    "claude": ["api.anthropic.com", "claude.ai", "console.anthropic.com",
-               "platform.claude.com", "statsig.anthropic.com"],
+    # From Claude Code's own list of what it needs (network-config in its
+    # documentation): the API, and the three hosts signing in goes through.
+    # The rest of that list is optional and left to be ticked: telemetry
+    # (Datadog), claude.ai connectors (mcp-proxy.anthropic.com), updates.
+    "claude": ["api.anthropic.com", "claude.ai", "claude.com",
+               "platform.claude.com"],
     "codex": ["api.openai.com", "auth.openai.com", "chatgpt.com"],
 }
 
