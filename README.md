@@ -810,9 +810,15 @@ setting, a store on a local disk:
 podman system reset -f                    # empties the store in your home
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/containers"
 mkdir -p "$conf"
-printf '[storage]\ndriver = "overlay"\ngraphroot = "/var/tmp/%s-containers"\n' \
+printf '[storage]\ndriver = "overlay"\ngraphroot = "/var/tmp/%s-containers"\n[storage.options.overlay]\nignore_chown_errors = "true"\n' \
   "$USER" > "$conf/storage.conf"
 ```
+
+The last line is for an account with no subuid range, which is the usual
+company for a network home: with one uid to give, a base image's files owned
+by anybody but root cannot be unpacked (`potentially insufficient UIDs or
+GIDs … lchown /etc/gshadow: invalid argument`) unless podman is told to let
+those chowns go. It does no harm where there is a range.
 
 `$XDG_CONFIG_HOME` and not `~/.config`, because a managed machine may have
 moved it, and a setting in the usual place is then one podman never reads;
