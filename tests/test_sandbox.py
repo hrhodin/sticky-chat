@@ -1920,3 +1920,35 @@ class TestWhetherAFenceWorksHere:
         monkeypatch.setattr(box.subprocess, "run", lambda *a, **k: Done())
         assert "not reaching the fence" in box.try_out(box.DOCKER,
                                                        sticky.CLAUDE)
+
+
+class TestEachFenceDescribesItself:
+
+    def test_no_row_leans_on_the_row_above_it(self, box):
+        """On a machine without docker, docker's row is one grey line, and
+        "the same" under it is the same as nothing. Another fence may be
+        named, in passing; it may not be what the sentence stands on."""
+        for fence in box.FENCES:
+            for said in (fence.blurb, fence.costs):
+                assert not said.lower().startswith("the same"), fence.name
+        assert "(like docker" in box.PODMAN.blurb
+
+    def test_a_fence_that_cannot_be_had_is_one_grey_line(self, sticky,
+                                                         monkeypatch, capsys):
+        """The reason and nothing else: what it would have reached and what
+        it costs are things to weigh about a fence you can choose."""
+        import argparse
+        cmds = sticky.commands
+        monkeypatch.setattr(cmds, "unavailable",
+                            lambda fence: "" if fence is cmds.OFF
+                            else f"{fence.needs} is not installed")
+        monkeypatch.setattr(cmds, "what_to_do", lambda fence, why: "")
+        cmds.cmd_sandbox(argparse.Namespace(set=None, build=None,
+                                            sandbox_image=None))
+        out = capsys.readouterr().out
+        rows = [line for line in out.splitlines() if "not installed" in line]
+        assert len(rows) == 3
+        for row in rows:
+            assert row.startswith(cmds.DIM) and row.endswith(cmds.RESET)
+        for fence in (cmds.FENCES[1], cmds.FENCES[2], cmds.BWRAP):
+            assert fence.blurb not in out and fence.costs[:30] not in out

@@ -3203,7 +3203,20 @@ def cmd_sandbox(args) -> int:
     print()
     for fence in FENCES:
         why = unavailable(fence)
-        state = f"{DIM}{why}{RESET}" if why else "ready"
+        if why:
+            # One grey line, and the reason is the whole of it. What a fence
+            # would have reached and what it costs to keep are things to
+            # weigh about a fence you can choose; of one you cannot they are
+            # three lines to read past. The line after it, where there is
+            # one, is still the reason: which setting said no, and whose it
+            # is to change.
+            width = max(40, terminal_width() - 12)
+            rows = wrap(why, width, 3) or [why]
+            print(f"{DIM}  {fence.name:<8} {rows[0]}{RESET}")
+            for more in [*rows[1:], *wrap(what_to_do(fence, why), width, 3)]:
+                print(f"{DIM}  {'':<8} {more}{RESET}")
+            continue
+        state = "ready"
         if fence.cli and not why:
             # Asked of this engine and not of the machine: the answer is
             # about a store only this fence can see into. A fence that
@@ -3234,8 +3247,7 @@ def cmd_sandbox(args) -> int:
                              else f"tried just now, and it does not hold a "
                                   f"tab: {tried}", width, 3):
                 print(f"  {'':<8} {line}")
-        for note in ([what_to_do(fence, why)] if why else
-                     store_notes(fence)):
+        for note in store_notes(fence):
             for line in wrap(note, width, 3) if note else []:
                 print(f"  {'':<8} {line}")
         # The half the prompt has no room for: what keeping this fence

@@ -332,8 +332,14 @@ DOCKER = Fence(
 PODMAN = Fence(
     name="podman",
     label="container",
-    blurb="the same, rootless: no daemon, no docker group",
-    costs="the same image, built once more: each engine keeps its own store",
+    # Said whole, and not as "the same as docker": on a machine with no
+    # docker the row above this one is a grey line, and a description that
+    # leans on it describes nothing. What the two share is a note at the end.
+    blurb="this project only; the toolchain is the image's (like docker, "
+          "with no daemon and no docker group)",
+    costs="an image to build, and what your project builds with added to it; "
+          "one sign-in inside, because your login is not readable from in "
+          "there (its own image store: one docker built is not here)",
     needs="podman",
     cli="podman",
     down="podman is not answering - on macOS or Windows its virtual machine "
