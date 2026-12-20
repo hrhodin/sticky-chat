@@ -343,7 +343,7 @@ PODMAN = Fence(
           "own)",
     needs="podman",
     cli="podman",
-    down="podman is not running (on macOS or Windows: podman machine start)",
+    down="podman is not running; on macOS or Windows: podman machine start",
     keep_id=True,
     follows=1,                  # the image, as docker's
     uses_image=True,
