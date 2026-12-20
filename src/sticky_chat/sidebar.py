@@ -547,10 +547,18 @@ def ask_line(waiting: list[dict]) -> str:
     if not waiting:
         return ""
     items = [item for request in waiting for item in request["items"]]
-    if len(items) == 1:
+    net = [item for request in waiting for item in request.get("net", [])]
+    if len(items) == 1 and not net:
         path, write = items[0]
         return f"C-g G: allow {'writing' if write else 'reading'} {path}?"
-    return f"C-g G: the agent asks for {len(items)} paths"
+    if len(net) == 1 and not items:
+        kind, target, write = net[0]
+        return (f"C-g G: allow reaching {target}?" if kind == "host" else
+                f"C-g G: allow {'pushing to' if write else 'fetching'} "
+                f"{target}?")
+    if not net:
+        return f"C-g G: the agent asks for {len(items)} paths"
+    return f"C-g G: the agent asks for {len(items) + len(net)} things"
 
 
 def auto_line(auto: int) -> str:

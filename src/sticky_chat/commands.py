@@ -21,6 +21,7 @@ from .agents import (
     AGENTS,
     CLAUDE,
     DEFAULT_AGENT,
+    SHELL,
     Agent,
     agent_named,
     installed_agents,
@@ -83,6 +84,11 @@ from .sandbox import (
     remember,
     revoke,
     store_notes,
+    net_items,
+    apply_net,
+    net_of,
+    net_on,
+    set_net,
     store_on_network,
     store_target,
     move_store,
@@ -2267,6 +2273,11 @@ def ask_project(tm: Tmux, source: str | None, given: str | None,
     if fence:
         said_line("sandbox> ", fence)
         return path, name, fence
+    if name == SHELL.name:
+        # Not asked of a shell. It is your own terminal, there to look at
+        # what an agent did from outside the fence, and the shell it runs is
+        # the host's, which no image has. `--sandbox` still says otherwise.
+        return path, name, OFF.name
     was = fenced_by(launched_as(tm, claude_pane(tm, source) or source,
                                 agent_named(name))) if source else ""
     fence = remembered() or was or suggested_fence()
@@ -2463,7 +2474,7 @@ def fence_tab(command: str, project: str, agent: Agent, args,
                 f"agent's flag of that name, put it after `--`, where "
                 f"everything\n  reaches the agent untouched:\n"
                 f"    sticky-chat start . -- --sandbox {asked}")
-    elif inherited or getattr(args, "agent_cmd", None):
+    elif inherited or getattr(args, "agent_cmd", None) or agent is SHELL:
         return command
     else:
         fence = fence_named(default_fence())
@@ -2525,6 +2536,13 @@ def fence_tab(command: str, project: str, agent: Agent, args,
         problem = ensure_image(image, fence.cli)
         if problem:
             die(problem)
+        if net_on() and not runs_in_image(image, "python3", cli=fence.cli):
+            # The forwarder that stands in for a network is a Python
+            # script, and without it a tab with no network has no agent.
+            die(f"the network is fenced (`sandbox --net on`) and {image} "
+                f"has no python3 for the forwarder: `sticky-chat sandbox "
+                f"--build {fence.name}` rebuilds it, or `sticky-chat "
+                f"sandbox --net off`")
     return refence(command, fence, project, agent, image, extra)
 
 
@@ -3389,17 +3407,33 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
 
 
 def apply_items(project: str, items: list[dict], checked: set,
-                read_only: bool = False) -> dict:
+                read_only: bool = False, net: str = "") -> dict:
     """Make the project's list what is ticked. What was `granted`, what was
     `withdrawn`, what was asked for and `refused`, and any `problem`.
 
     A held row unticked is taken back; a row not held and ticked is
     granted, read-only if that was the answer; anything else is left as it
-    is, so an answer that changes nothing writes nothing.
+    is, so an answer that changes nothing writes nothing. Rows for a host or
+    a repository go to the gate `net` names, and are reported apart, because
+    they change nothing a restart is needed for.
     """
-    done = {"granted": [], "withdrawn": [], "refused": [], "problem": ""}
+    done = {"granted": [], "withdrawn": [], "refused": [], "problem": "",
+            "net": [], "net_withdrawn": []}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
+        if item.get("kind") in ("host", "repo"):
+            # The gate reads its list again by itself: nothing restarts.
+            what = apply_net(net, item, ticked, read_only) if net else ""
+            said = f"{item['label']} ({item['mode']})"
+            if what == "granted":
+                done["net"].append(
+                    f"{item['label']} (fetch)" if read_only
+                    and item["kind"] == "repo" else said)
+            elif what == "withdrawn":
+                done["net_withdrawn"].append(item["label"])
+            elif not ticked and item["group"].endswith("asked for"):
+                done["refused"].append(item["label"])
+            continue
         if item["held"]:
             if not ticked and revoke(project, item["label"]):
                 done["withdrawn"].append(item["label"])
@@ -3435,6 +3469,12 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
     if done["withdrawn"]:
         parts.append("Access was withdrawn from: "
                      + some(done["withdrawn"]) + ".")
+    if done.get("net"):
+        parts.append("The network now lets you reach: "
+                     + some(done["net"]) + ".")
+    if done.get("net_withdrawn"):
+        parts.append("Network access was withdrawn from: "
+                     + some(done["net_withdrawn"]) + ".")
     if done["refused"]:
         parts.append("Not approved: " + some(done["refused"]) + ".")
     if linked_left:
@@ -3445,6 +3485,9 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
     if restarted:
         return ("sticky: your access changed and this tab was restarted, "
                 "so anything you had running is stopped. " + " ".join(parts))
+    if done.get("net") or done.get("net_withdrawn"):
+        return ("sticky: your access changed. " + " ".join(parts)
+                + " Nothing was restarted; what you had running still is.")
     return ("sticky: your access request was answered. " + " ".join(parts)
             + " Nothing changed and nothing was restarted; carry on "
               "without these or say what you need them for.")
@@ -3562,7 +3605,11 @@ def cmd_grant(args) -> int:
         changed = bool(done["granted"] or done["withdrawn"])
         told = bool(waiting or done["withdrawn"])
         if not changed:
-            say("refused: nothing was granted" if done["refused"]
+            say("network: " + ", ".join(
+                [*done["net"], *(f"{label} withdrawn"
+                                 for label in done["net_withdrawn"])])
+                if done["net"] or done["net_withdrawn"]
+                else "refused: nothing was granted" if done["refused"]
                 else "nothing changed")
             if waiting and tm and pane:
                 # The agent is still there, waiting to hear: no restart
@@ -3586,6 +3633,22 @@ def cmd_grant(args) -> int:
         plan = grant_plan(asked_for(waiting),
                           progress=None if approve else counting)
         items = plan_items(plan, held)
+        gate = net_of(command)
+        wanted = list(dict.fromkeys(
+            target for request in waiting
+            for target in request.get("net", [])))
+        if gate:
+            items += net_items(gate, wanted)
+        elif wanted and not items:
+            for request in waiting:
+                settle(request)
+            say("the network is not restricted in this tab")
+            if tm and pane:
+                prefill(tm, pane, "sticky: the network is not restricted in "
+                                  "this tab, so there is nothing to approve: "
+                                  + ", ".join(t for _, t, _ in wanted)
+                                  + " should be reachable as it is.", 0)
+            return 0
         if approve:
             if not waiting:
                 say("nothing is waiting to be answered")
@@ -3595,7 +3658,7 @@ def cmd_grant(args) -> int:
                        if not item["missing"] and (
                            item["held"]
                            or (answer in ("y", "a", "r")
-                               and item["group"] == GROUP_ASKED)
+                               and item["group"].endswith(GROUP_ASKED))
                            or (answer == "a"
                                and item["group"] == GROUP_LINKED))}
         else:
@@ -3607,19 +3670,21 @@ def cmd_grant(args) -> int:
                 f"{who} asks for access" if waiting
                 else f"Permissions of {os.path.basename(project) or project}",
                 why, items,
-                "Applying a change restarts this tab. The conversation "
-                "resumes, but everything the agent started in it is "
-                "stopped: running jobs, watchers, scheduled checks."
+                "Applying a change to paths restarts this tab. The "
+                "conversation resumes, but everything the agent started in "
+                "it is stopped: running jobs, watchers, scheduled checks."
+                + (" Network rows take effect at once." if gate else "")
                 if fenced else "",
-                "A change restarts this tab and stops what the agent "
-                "started in it." if fenced else "",
+                "A change to paths restarts this tab and stops what the "
+                "agent started in it." if fenced else "",
                 asked=bool(waiting), add=typed_path,
                 stopped=plan["stopped"])
         if answer == "":
             return 0
         if answer in ("n", "q"):
             checked = {n for n, item in enumerate(items, 1) if item["held"]}
-        done = apply_items(project, items, checked, read_only=answer == "r")
+        done = apply_items(project, items, checked, read_only=answer == "r",
+                           net=gate)
         left = len([1 for n, item in enumerate(items, 1)
                     if item["group"] == GROUP_LINKED and n not in checked])
         return finish(done, left if done["granted"] else 0)
@@ -3697,6 +3762,15 @@ def cmd_sandbox(args) -> int:
         if problem:
             die(problem)
         print(f"sticky: built {image} for {fence.cli}")
+        return 0
+    if getattr(args, "net", None):
+        if args.net not in ("on", "off"):
+            die("--net takes on or off")
+        set_net(args.net == "on")
+        print("sticky: new container tabs have no network except through "
+              "the gate: the agent's own service and what you approve "
+              "(C-g G)" if args.net == "on" else
+              "sticky: new tabs have an open network")
         return 0
     if getattr(args, "fix", False):
         fence = engine_named("")

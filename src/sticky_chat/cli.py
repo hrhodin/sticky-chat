@@ -375,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--build", metavar="HOW", nargs="?", const="",
                    help="build the container image tabs run in, for the "
                         "engine named or the one new tabs open in")
+    p.add_argument("--net", metavar="on|off",
+                   help="whether new container tabs reach the network only "
+                        "through an allowlist you approve (default off)")
     p.add_argument("--fix", action="store_true",
                    help="move a rootless engine's image store off a "
                         "network filesystem, where builds fail")

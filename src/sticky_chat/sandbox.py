@@ -103,6 +103,7 @@ import pwd
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -110,6 +111,7 @@ import threading
 import time
 from dataclasses import dataclass
 
+from . import netgate
 from .agents import Agent, conversation_file
 from .util import STATE_HOME, shell_quote
 
@@ -1596,6 +1598,7 @@ REQUEST_SCRIPT = """\
 # at the keyboard to let this sandbox reach more of the host.
 #
 #   sticky-request /a /b --write /c --why the dataset and somewhere to save
+#   sticky-request --net pypi.org --repo github.com/owner/name --why to install
 #
 # Every path in one go, because each answer restarts the tab. Paths are
 # read-only until --write, which holds for the paths after it (--read
@@ -1608,6 +1611,12 @@ while [ $# -gt 0 ]; do
     --write) mode=write ;;
     --read) mode=read ;;
     --why) shift; why="$*"; break ;;
+    --net) shift; list="${list}net	$1
+" ;;
+    --repo) shift; list="${list}repo	$1
+" ;;
+    --repo-write) shift; list="${list}repow	$1
+" ;;
     /*) list="$list$mode	$1
 " ;;
     *) why="$*"; break ;;
@@ -1615,7 +1624,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$list" ]; then
-  echo "usage: sticky-request [--write] /absolute/path ... [--why reason]" >&2
+  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--why reason]" >&2
   exit 2
 fi
 dir="$HOME/%s"
@@ -1623,10 +1632,11 @@ mkdir -p "$dir" || exit 1
 file="$dir/$(date +%%s)-$$"
 { printf '%%s\\n%%s\\n' "$PWD" "$why"; printf '%%s' "$list"; } > "$file.new" \\
   && mv "$file.new" "$file" || exit 1
-echo "Asked. Now stop and tell the user: press C-g G in this tab to answer."
-echo "If they allow it, this tab restarts with the paths mounted and the"
-echo "conversation resumes. Everything you started in here - jobs, watchers,"
-echo "scheduled checks - is stopped by that restart and has to be started again."
+echo "Asked. Now stop and tell the user: a review has opened in this tab"
+echo "(C-g G reopens it). Allowing a path restarts this tab: the conversation"
+echo "resumes, but everything you started in here - jobs, watchers, scheduled"
+echo "checks - is stopped and has to be started again. Allowing a host or a"
+echo "repository takes effect at once, with no restart."
 """ % REQUESTS
 
 BRIEF_START = "<!-- sticky-chat sandbox: start -->"
@@ -1656,6 +1666,15 @@ reopens it). If they allow it, this tab restarts with the paths mounted at
 the same paths and the conversation resumes; everything you started in here
 (jobs, watchers, scheduled checks) is stopped by that restart, so ask before
 starting anything long-running, and start it again afterwards.
+
+The network may be restricted too. If a connection is refused with "not an
+approved destination", or git says a repository is not approved, ask the
+same way - a host, a repository to fetch, or one to push to:
+
+    {command} --net pypi.org --repo github.com/owner/name --repo-write github.com/owner/other --why the reason
+
+Git URLs for the usual hosts work unchanged once the repository is approved.
+Network approvals take effect at once and restart nothing.
 {BRIEF_END}
 """
 
@@ -1807,18 +1826,24 @@ def requests_for(home: str, project: str) -> list[dict]:
         if len(rows) < 3 or not (under(rows[0], here)
                                  or under(os.path.realpath(rows[0]), real)):
             continue
-        items = []
+        items, net = [], []
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
+            if tab and mode in ("net", "repo", "repow"):
+                wanted = net_target(mode, path.strip())
+                if wanted and wanted not in net:
+                    net.append(wanted)
+                continue
             # A path with a control character in it is not shown cleaned
             # up: what is granted has to be exactly what was read.
             if (tab and mode in ("read", "write") and path.startswith("/")
                     and path.isprintable()):
                 items.append((os.path.normpath(path), mode == "write"))
-        if items:
+        if items or net:
             found.append({"file": os.path.join(folder, name),
                           "why": plain(rows[1].strip()),
-                          "items": items[:REQUEST_PATHS]})
+                          "items": items[:REQUEST_PATHS],
+                          "net": net[:REQUEST_PATHS]})
     return found
 
 
@@ -1838,6 +1863,301 @@ def settle(request: dict) -> None:
         os.remove(request["file"])
     except OSError:
         pass
+
+
+# ------------------------------------------------------------ the network
+#
+# A fence holds files. What an agent can read it can still send anywhere,
+# unless the network is fenced as well - and that is this: the container is
+# started with no network at all, and one socket in it leads to a proxy on
+# the host (`netgate`) that lets through what the project's list names. A
+# small forwarder inside turns the socket into an ordinary proxy address.
+
+NET_SOCK = "/run/sticky-net.sock"
+NET_ENTER = "/usr/local/bin/sticky-enter"
+NET_FWD = "/usr/local/bin/sticky-netfwd"
+NET_GITCONFIG = "/etc/gitconfig"
+
+# What each agent has to reach to work at all, and so what a new list starts
+# with - for that agent only. A tab running one of them has no business
+# talking to the other's servers, and one running a local model has none
+# talking to either.
+AGENT_HOSTS = {
+    "claude": ["api.anthropic.com", "claude.ai", "console.anthropic.com",
+               "platform.claude.com", "statsig.anthropic.com"],
+    "codex": ["api.openai.com", "auth.openai.com", "chatgpt.com"],
+}
+
+# Started before the agent in a container whose network is fenced: the
+# forwarder, and a moment for it to be listening.
+ENTER_SCRIPT = f"""\
+#!/bin/sh
+# Written by sticky-chat. Turns the socket to the host's gate into a proxy
+# on 127.0.0.1:{netgate.FORWARDER_PORT}, then runs the tab's command.
+if [ -S {NET_SOCK} ]; then
+  python3 {NET_FWD} {NET_SOCK} {netgate.FORWARDER_PORT} >/dev/null 2>&1 &
+  n=0
+  while [ $n -lt 40 ] && ! python3 -c "import socket; socket.create_connection(('127.0.0.1', {netgate.FORWARDER_PORT}), 1)" 2>/dev/null; do
+    n=$((n + 1)); sleep 0.1
+  done
+fi
+exec "$@"
+"""
+
+
+def net_file() -> str:
+    return os.path.join(sandbox_dir(), "net")
+
+
+def net_on() -> bool:
+    """Whether new fenced tabs get a fenced network. Off until asked for."""
+    try:
+        with open(net_file(), encoding="utf-8") as fh:
+            return fh.read().strip() == "on"
+    except OSError:
+        return False
+
+
+def set_net(on: bool) -> None:
+    os.makedirs(sandbox_dir(), exist_ok=True)
+    with open(net_file(), "w", encoding="utf-8") as fh:
+        fh.write("on\n" if on else "off\n")
+
+
+def net_dir() -> str:
+    return os.path.join(sandbox_dir(), "netgate")
+
+
+def socket_dir() -> str:
+    """Where the gates' sockets are: somewhere short. A unix socket's path
+    has about a hundred bytes, and a state directory on a network home has
+    used most of them before the name starts."""
+    return os.path.join("/tmp", f"sticky-net-{os.getuid()}")
+
+
+def net_key(project: str, agent_name: str) -> str:
+    """One list, and one gate, per project and agent: what a Claude tab may
+    reach is not what a Codex tab on the same project may."""
+    return hashlib.sha256("\0".join(
+        (STATE_HOME, os.path.abspath(project), agent_name)
+    ).encode("utf-8")).hexdigest()[:16]
+
+
+def net_files(key: str) -> tuple[str, str, str]:
+    """The list, the log of what was refused, and the socket, of one gate."""
+    return (os.path.join(net_dir(), key + ".json"),
+            os.path.join(net_dir(), key + ".denied"),
+            os.path.join(socket_dir(), key + ".sock"))
+
+
+def net_of(command: str) -> str:
+    """The key of the gate a command line goes out through, or ""."""
+    try:
+        words = shlex.split(split_command(command)[0])
+    except ValueError:
+        return ""
+    for word in words:
+        host, colon, rest = word.partition(":")
+        if colon and rest.split(":")[0] == NET_SOCK:
+            name = os.path.basename(host)
+            if name.endswith(".sock") and os.path.dirname(host) == socket_dir():
+                return name[:-len(".sock")]
+    return ""
+
+
+def _write_tool(name: str, text: str, mode: int = 0o644) -> str:
+    """A file in the tools directory, rewritten only when it differs."""
+    path = os.path.join(tools_dir(), name)
+    os.makedirs(tools_dir(), exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.read() == text:
+                return path
+    except OSError:
+        pass
+    with open(path + ".new", "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(path + ".new", mode)
+    os.replace(path + ".new", path)
+    return path
+
+
+def net_args(fence: Fence, project: str, agent_name: str) -> list[str]:
+    """What fences a container's network, or nothing if that is off.
+
+    No network, the socket, the forwarder started ahead of the command, and
+    the proxy named in the environment. Git is pointed at the gate's relay
+    by the system's git configuration, so a URL for one of the usual hosts
+    is fetched through it with the host's credential and none in here.
+
+    A list that does not exist yet is started with what this agent needs to
+    reach its own service, and nothing else.
+    """
+    if not fence.cli or not net_on():
+        return []
+    key = net_key(project, agent_name)
+    allow, _, sock = net_files(key)
+    try:
+        os.makedirs(net_dir(), exist_ok=True)
+        if not os.path.exists(allow):
+            netgate.save_allowlist(allow, {
+                "hosts": list(AGENT_HOSTS.get(agent_name, [])), "repos": []})
+        enter = _write_tool("sticky-enter", ENTER_SCRIPT, 0o755)
+        forward = _write_tool("sticky-netfwd", netgate.FORWARDER_SCRIPT)
+        gitconf = _write_tool("gitconfig", netgate.git_config(
+            port=netgate.FORWARDER_PORT))
+    except OSError:
+        return []
+    ro, label = (":ro,z", ":z") if relabel() else (":ro", "")
+    args = ["--network", "none", "--entrypoint", NET_ENTER,
+            "-v", f"{sock}:{NET_SOCK}{label}",
+            "-v", f"{enter}:{NET_ENTER}{ro}",
+            "-v", f"{forward}:{NET_FWD}{ro}",
+            "-v", f"{gitconf}:{NET_GITCONFIG}{ro}"]
+    if sys.platform != "linux":
+        # Off Linux the engine is in a virtual machine, and a socket shared
+        # into it arrives owned by root with group access, whoever owns it
+        # out here (seen with Docker Desktop on macOS: `Permission denied`
+        # for the tab's own uid). The group is what lets the agent's account
+        # connect; on Linux the socket is yours inside as it is outside.
+        args += ["--group-add", "0"]
+    for name, value in netgate.proxy_env().items():
+        args += ["-e", f"{name}={value}"]
+    return args
+
+
+def gate_alive(sock: str) -> bool:
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1)
+    try:
+        probe.connect(sock)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def ensure_gate(command: str, wait: float = 5.0) -> str:
+    """Have the gate a command line goes out through running, before the
+    tab is. "" when it is, or there is none to run; otherwise what is wrong.
+
+    Before, because the engine mounts the socket when the container starts,
+    and a socket that is not there yet is mounted as an empty directory.
+    Its own process, detached: a gate outlives the command that started it
+    and serves every tab of its project until the machine goes down, and a
+    tab put back after that starts it again here.
+    """
+    key = net_of(command)
+    if not key:
+        return ""
+    allow, denied, sock = net_files(key)
+    if gate_alive(sock):
+        return ""
+    try:
+        os.makedirs(socket_dir(), mode=0o700, exist_ok=True)
+        os.makedirs(net_dir(), exist_ok=True)
+        if os.path.isdir(sock) and not os.path.islink(sock):
+            os.rmdir(sock)              # what an engine left for a socket
+        package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(net_dir(), key + ".log"), "ab") as log:
+            subprocess.Popen(
+                [sys.executable, "-m", "sticky_chat.netgate", sock, allow,
+                 denied],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=True, cwd="/",
+                env={**os.environ, "PYTHONPATH": package})
+    except OSError as exc:
+        return f"the network gate could not be started: {exc}"
+    until = time.monotonic() + wait
+    while time.monotonic() < until:
+        if gate_alive(sock):
+            return ""
+        time.sleep(0.1)
+    return ("the network gate did not come up; see "
+            + os.path.join(net_dir(), key + ".log"))
+
+
+def net_target(mode: str, text: str):
+    """One thing asked of the network, as `(kind, target, write)`, or None
+    if it does not read as one. `mode` is the request's word for it: `net`
+    for a host, `repo` to fetch a repository, `repow` to push to it."""
+    if not text.isprintable() or len(text) > 200:
+        return None
+    if mode == "net":
+        entry = netgate.parse_entry(text)
+        return ("host", netgate.format_entry(*entry), False) if entry \
+            else None
+    text = text.split("://", 1)[-1]
+    host, slash, path = text.partition("/")
+    repo = netgate.normalize_repo(path) if slash else None
+    host = netgate.normalize_host(host)
+    if not repo or not netgate.valid_name(host):
+        return None
+    return ("repo", f"{host}/{repo}", mode == "repow")
+
+
+def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
+    """A gate's list as rows for the checklist: what it lets through now,
+    ticked; what was asked for, ticked; and what was tried and turned away
+    since, not ticked - which is how a host nobody thought to ask for is
+    found."""
+    allow, denied, _ = net_files(key)
+    current = netgate.load_allowlist(allow)
+
+    def row(group, kind, target, write, on, held):
+        return {"group": group, "label": target, "kind": kind,
+                "mode": ("connect" if kind == "host" else
+                         "fetch+push" if write else "fetch"),
+                "note": "", "on": on, "write": write, "held": held,
+                "missing": False}
+
+    items = [row("network: allowed now", "host", entry, False, True, True)
+             for entry in current["hosts"]]
+    items += [row("network: allowed now", "repo",
+                  f"{repo['host']}/{repo['path']}", bool(repo.get("write")),
+                  True, True) for repo in current["repos"]]
+    have = {(item["kind"], item["label"]): item["write"] for item in items}
+
+    def fresh(kind, target, write):
+        return have.get((kind, target), None) is None or (
+            write and not have[(kind, target)])
+
+    for kind, target, write in asked:
+        if fresh(kind, target, write):
+            items.append(row("network: asked for", kind, target, write,
+                             True, False))
+            have[(kind, target)] = write
+    for item in netgate.recent_denials(denied, allowlist=current):
+        kind, target = item.get("kind"), item.get("target", "")
+        write = bool(item.get("write"))
+        if kind in ("host", "repo") and fresh(kind, target, write):
+            items.append(row("network: tried and refused", kind, target,
+                             write, False, False))
+            have[(kind, target)] = write
+    return items
+
+
+def apply_net(key: str, item: dict, ticked: bool,
+              read_only: bool = False) -> str:
+    """Make one network row true of the gate's list. What happened to it:
+    "granted", "withdrawn", or "" for no change. Read by the gate the next
+    time something connects; nothing is restarted."""
+    allow = net_files(key)[0]
+    if item["kind"] == "host":
+        if item["held"] and not ticked:
+            return "withdrawn" if netgate.remove_host(allow, item["label"]) \
+                else ""
+        if not item["held"] and ticked:
+            return "granted" if netgate.add_host(allow, item["label"]) else ""
+        return ""
+    host, _, repo = item["label"].partition("/")
+    if item["held"] and not ticked:
+        return "withdrawn" if netgate.remove_repo(allow, host, repo) else ""
+    if not item["held"] and ticked:
+        return "granted" if netgate.add_repo(
+            allow, host, repo, item["write"] and not read_only) else ""
+    return ""
 
 
 # --------------------------------------------------------------- the gpu
@@ -2191,6 +2511,7 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
     # What the project has been granted, ahead of what this one command
     # line asked for, so an argument of yours still has the last word.
     extra = [*gpu_args(fence), *tool_args(fence, agent.name),
+             *net_args(fence, project, agent.name),
              *grant_args(fence, granted_rows(project)), *(extra or [])]
     if fence is BWRAP:
         return bwrap_command(inside, project, agent, extra)
@@ -2214,6 +2535,9 @@ def make_home(command: str) -> None:
             os.makedirs(home, exist_ok=True)
         except OSError:
             pass                        # the engine will say it better
+        problem = ensure_gate(command)
+        if problem:
+            print(f"sticky: {problem}", file=sys.stderr)
         if fenced_by(command) == BWRAP.name:
             equip_home(home)
             return

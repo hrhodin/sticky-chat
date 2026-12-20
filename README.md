@@ -1014,6 +1014,38 @@ it are not in the agent's home: they are mounted read-only from
 `/etc/claude-code/CLAUDE.md` for Claude Code), so the agent cannot change
 them and the host writes nothing into a directory the agent arranges.
 
+### Fencing the network
+
+A fence holds files; what an agent can read it can still send anywhere.
+`sticky-chat sandbox --net on` fences the network of container tabs opened
+from then on (`--net off` undoes it; tabs already open keep what they
+have):
+
+- the container is started with **no network at all**. One socket in it
+  leads to a small proxy sticky runs on the host, which lets through only
+  what the project's list names. Programs inside reach it as an ordinary
+  proxy (`HTTPS_PROXY`), so anything that honours proxy settings works and
+  anything that does not has no network;
+- a new list holds what the tab's agent needs for its own service -
+  Anthropic's hosts for Claude Code, OpenAI's for Codex, nothing for any
+  other agent - and nothing else. There is one list per project and agent;
+- **git goes through a relay**: `github.com`, `gitlab.com`, `bitbucket.org`
+  and `codeberg.org` URLs work unchanged, but only for repositories on the
+  list, with fetching and pushing allowed apart. Your credential is added
+  on the host and never enters the container;
+- the agent asks the same way it asks for a path:
+  `sticky-request --net pypi.org --repo github.com/owner/name --repo-write
+  github.com/owner/other --why ...`. The rows appear on the `C-g G` screen
+  under **network: allowed now**, **asked for**, and **tried and refused** -
+  the last is every destination that was turned away in the past hour, so a
+  host nobody thought to ask for is one tick away. A network change takes
+  effect at once and restarts nothing.
+
+The image has to have `python3` (a current one does; `sticky-chat sandbox
+--build` if not). What it does not do: it sees host names, not URLs, so an
+allowed host that serves many sites serves all of them; and it is a list of
+where data may go, not of what may be sent there.
+
 **Links.** A granted path that is a link has two names, and both go in: the
 one you granted and the one it really is, each at its own path - a Python
 environment granted as `/media/default/…/.venv` records

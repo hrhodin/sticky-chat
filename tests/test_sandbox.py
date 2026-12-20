@@ -2791,3 +2791,112 @@ class TestAContainerGetsItsToolsFromOutsideItsHome:
 
     def test_a_namespace_has_no_mounts_to_give(self, box):
         assert box.tool_args(box.BWRAP, "claude") == []
+
+
+class TestTheNetworkIsFencedToo:
+    """Opt-in: no network in the container, one socket to a gate on the
+    host, and a list the same screen changes."""
+
+    def test_it_is_off_until_asked_for(self, box, sticky, tmp_path):
+        assert box.net_on() is False
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        assert "--network" not in line and box.net_of(line) == ""
+
+    def test_a_fenced_line_has_no_network_and_one_way_out(self, box, sticky,
+                                                          tmp_path):
+        box.set_net(True)
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        key = box.net_key(str(tmp_path), "claude")
+        assert box.net_of(line) == key
+        assert "--network none" in line
+        assert "--entrypoint /usr/local/bin/sticky-enter" in line
+        assert f"{box.net_files(key)[2]}:/run/sticky-net.sock" in line
+        assert "HTTPS_PROXY=http://127.0.0.1:3128" in line
+        assert box.inner_command(line) == "claude", "the agent's own words"
+        assert len(box.net_files(key)[2]) < 100, "a socket path is short"
+        assert box.refence("claude", box.BWRAP, str(tmp_path),
+                           sticky.CLAUDE).count("sticky-net") == 0
+
+    def test_each_agent_starts_with_its_own_service_and_no_other(
+            self, box, sticky, tmp_path):
+        box.set_net(True)
+        hosts = {}
+        for agent in (sticky.CLAUDE, sticky.CODEX):
+            box.refence(agent.command, box.DOCKER, str(tmp_path), agent)
+            allow = box.net_files(box.net_key(str(tmp_path), agent.name))[0]
+            hosts[agent.name] = box.netgate.load_allowlist(allow)["hosts"]
+        assert "api.anthropic.com" in hosts["claude"]
+        assert "api.openai.com" in hosts["codex"]
+        assert not set(hosts["claude"]) & set(hosts["codex"])
+        assert box.AGENT_HOSTS.get("generic") is None, \
+            "and a local model starts with nothing"
+
+    def test_a_request_names_hosts_and_repositories(self, box, tmp_path):
+        home, project = tmp_path / "claude", tmp_path / "proj"
+        home.mkdir(), project.mkdir()
+        box.equip_home(str(home))
+        done = subprocess.run(
+            ["sh", str(home / "bin" / "sticky-request"), "--net", "PyPI.org",
+             "--repo", "github.com/Owner/Name.git", "--repo-write",
+             "https://gitlab.com/g/p", "--net", "not a host",
+             "--why", "to", "install"],
+            cwd=project, env={**os.environ, "HOME": str(home)},
+            capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        [request] = box.requests_for(str(home), str(project))
+        assert request["items"] == [] and request["why"] == "to install"
+        assert request["net"] == [("host", "pypi.org", False),
+                                  ("repo", "github.com/owner/name", False),
+                                  ("repo", "gitlab.com/g/p", True)]
+
+    def test_hosts_and_repositories_are_rows_of_the_same_list(self, box,
+                                                              sticky):
+        cmds = sticky.commands
+        key = "k" * 16
+        allow, denied, _ = box.net_files(key)
+        os.makedirs(os.path.dirname(allow))
+        box.netgate.save_allowlist(allow, {"hosts": ["api.anthropic.com"],
+                                           "repos": []})
+        box.netgate.DeniedLog(denied).record("host", "evil.example")
+        items = box.net_items(key, [("host", "pypi.org", False),
+                                    ("repo", "github.com/o/n", True),
+                                    ("host", "api.anthropic.com", False)])
+        assert [(i["group"], i["label"], i["mode"], i["on"]) for i in items] \
+            == [("network: allowed now", "api.anthropic.com", "connect", True),
+                ("network: asked for", "pypi.org", "connect", True),
+                ("network: asked for", "github.com/o/n", "fetch+push", True),
+                ("network: tried and refused", "evil.example", "connect",
+                 False)]
+        done = cmds.apply_items("/p", items, {2, 3}, read_only=True, net=key)
+        now = box.netgate.load_allowlist(allow)
+        assert now["hosts"] == ["pypi.org"], "unticked is withdrawn"
+        assert now["repos"] == [{"host": "github.com", "path": "o/n",
+                                 "write": False}], "read-only is fetch"
+        assert done["net_withdrawn"] == ["api.anthropic.com"]
+        assert not done["granted"] and not done["withdrawn"], \
+            "nothing a restart is needed for"
+        text = cmds.outcome_text(done, False)
+        assert "pypi.org (connect)" in text and "Nothing was restarted" in text
+
+    def test_a_gate_is_started_for_a_line_that_needs_one(self, box, sticky,
+                                                         tmp_path):
+        box.set_net(True)
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        sock = box.net_files(box.net_of(line))[2]
+        try:
+            assert box.ensure_gate(line) == ""
+            assert box.gate_alive(sock)
+            assert box.ensure_gate(line) == "", "and once is enough"
+            probe = box.socket.socket(box.socket.AF_UNIX)
+            probe.connect(sock)
+            probe.sendall(b"CONNECT example.invalid:443 HTTP/1.1\r\n\r\n")
+            assert b" 403 " in probe.recv(200)
+            probe.close()
+        finally:
+            subprocess.run(["pkill", "-f", sock], check=False)
+            for _ in range(30):
+                if not box.gate_alive(sock):
+                    break
+                time.sleep(0.1)
+            if os.path.exists(sock):
+                os.remove(sock)
