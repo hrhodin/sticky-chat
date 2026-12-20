@@ -141,9 +141,10 @@ class TestTakingTheFenceOffAgain:
         assert bare == "claude --dangerously-skip-permissions"
         again = box.refence(bare, box.DOCKER, "/Users/me/Code/thing",
                             sticky.CLAUDE)
-        assert again == line, "and putting it back is the same line"
+        assert again.startswith("docker run") and again.endswith(bare)
         assert box.refence(line, box.DOCKER, "/Users/me/Code/thing",
-                           sticky.CLAUDE) == line
+                           sticky.CLAUDE) == again, \
+            "and fencing a fenced line is the same line, not a longer one"
 
     def test_a_conversation_id_lands_on_the_agent(self, box, sticky):
         """The one that would break silently: an id put where this agent
@@ -301,8 +302,8 @@ class TestTheDefaultFenceAsksBeforeItBuilds:
     def test_a_fence_that_could_be_had_is_the_default_until_told(self, box,
                                                               monkeypatch):
         monkeypatch.setattr(box, "unavailable", lambda fence: "")
-        assert box.suggested_fence() == "docker", "there is one to be had"
-        assert box.default_fence() == "docker", "fenced unless told not to"
+        assert box.suggested_fence() == "podman", "there is one to be had"
+        assert box.default_fence() == "podman", "fenced unless told not to"
         box.remember("off")
         assert box.default_fence() == "off", "and off is an answer too"
 
@@ -571,8 +572,12 @@ class TestMoreThanOneEngine:
         """`refence` takes the old fence off before putting the new one on, so
         docker to podman is one move and not two."""
         docker, podman = self.both(box, sticky)
-        assert box.refence(docker, box.PODMAN, "/p", sticky.CLAUDE) == podman
-        assert box.refence(podman, box.DOCKER, "/p", sticky.CLAUDE) == docker
+        fresh = {fence.name: box.refence("claude", fence, "/p", sticky.CLAUDE)
+                 for fence in (box.DOCKER, box.PODMAN)}
+        assert box.refence(docker, box.PODMAN, "/p",
+                           sticky.CLAUDE) == fresh["podman"]
+        assert box.refence(podman, box.DOCKER, "/p",
+                           sticky.CLAUDE) == fresh["docker"]
         assert box.refence(podman, box.OFF, "/p", sticky.CLAUDE) == "claude"
 
     def test_a_conversation_id_still_lands_on_the_agent(self, box, sticky):
@@ -975,7 +980,7 @@ def test_an_agent_asks_from_inside_and_one_key_answers(
         first = wait_for(lambda: boxes() - before)
         assert first
         home = tmux("show-options", "-pqv", "-t", pane, "@sticky_home").strip()
-        said = shows(f"~/bin/sticky-request {data} --why for the test",
+        said = shows(f"sticky-request {data} --why for the test",
                      "Asked.", "No such file")
         assert "Asked." in said, said
         waiting = wait_for(lambda: os.listdir(
@@ -999,7 +1004,7 @@ def test_an_agent_asks_from_inside_and_one_key_answers(
         assert asking, "the review opened by itself"
         screen = tmux("capture-pane", "-p", "-J", "-t", asking)
         assert data in screen.replace("\n", "") \
-            and "restarts this tab" in screen
+            and "restarts this tab" in " ".join(screen.split())
         tmux("send-keys", "-t", asking, "-l", "yes go ahead")
         tmux("send-keys", "-t", asking, "Enter")
         assert wait_for(lambda: "not one of the answers" in tmux(
@@ -1015,7 +1020,7 @@ def test_an_agent_asks_from_inside_and_one_key_answers(
         tmux("send-keys", "-t", pane,
              "clear; printf '%s\\n> \\n%s\\n' ──────────────── ────────────────",
              "Enter")
-        told = wait_for(lambda: "access approved" in tmux(
+        told = wait_for(lambda: "your access changed" in tmux(
             "capture-pane", "-p", "-J", "-t", pane), tries=60)
         assert told, tmux("capture-pane", "-p", "-t", pane)
         assert data in tmux("capture-pane", "-p", "-J", "-t",
@@ -1595,7 +1600,7 @@ class TestWhetherTheNamespaceFenceCanBeHad:
         """It fences more: a namespace shares the host's /usr, its kernel and
         its uid, and a container shares only the last two."""
         monkeypatch.setattr(box, "unavailable", lambda fence: "")
-        assert box.suggested_fence() == "docker"
+        assert box.suggested_fence() == "podman"
 
     def test_a_fence_nobody_has_run_is_never_the_default(self, box,
                                                          monkeypatch):
@@ -2357,13 +2362,14 @@ class TestTheReview:
         assert plan["rows"][0]["real"] == f"{tree}/nvme/env"
         assert plan["rows"][2]["missing"] is True
         assert plan["linked"] == [(f"{tree}/weights", False)]
-        lines = cmds.plan_lines(plan)
-        assert (f"  read        {tree}/default/env"
-                f"  = symlink to {tree}/nvme/env") in lines, \
+        items = cmds.plan_items(plan)
+        text = "\n".join(cmds.item_lines(items))
+        assert (f"{tree}/default/env  = symlink to {tree}/nvme/env") in text, \
             "the link and what it leads to, on one row"
-        text = "\n".join(lines)
-        assert "links inside lead to 1 other place:" in text
+        assert "reached by links inside those" in text
         assert f"{tree}/weights" in text and "(not there)" in text
+        assert [item["on"] for item in items] == [True, True, False, False], \
+            "asked for is ticked; missing and linked are not"
 
     def test_one_directory_under_two_names_is_one_row(self, sticky,
                                                       tmp_path):
@@ -2395,46 +2401,6 @@ class TestTheReview:
         assert [(row["path"], row["write"]) for row in plan["rows"]] == [
             (f"{base}/data", False), (f"{base}/data/out", True)]
 
-    def test_a_long_list_comes_ten_at_a_time(self, sticky):
-        cmds = sticky.commands
-        plan = {"rows": [], "stopped": False,
-                "linked": [(f"/p/{n:02}", False) for n in range(23)]}
-        first = cmds.plan_lines(plan, 0)
-        assert any("showing 1-10 of 23" in line for line in first)
-        assert any("/p/09" in line for line in first)
-        assert not any("/p/10" in line for line in first)
-        last = cmds.plan_lines(plan, 20)
-        assert any("showing 21-23 of 23" in line for line in last)
-        assert sum("/p/" in line for line in cmds.plan_lines(plan, None)) == 23
-        assert not any("stopped" in line for line in first), \
-            "nothing was cut short, so nothing says it was"
-
-    def test_links_are_ticked_by_number_and_y_takes_the_ticked(
-            self, sticky, box, tmp_path, monkeypatch, capsys):
-        """Between none of the links and all of them."""
-        cmds = sticky.commands
-        base = os.path.realpath(tmp_path)
-        for name in ("asked", "l1", "l2", "l3", "l4"):
-            os.makedirs(f"{base}/{name}")
-        plan = {"rows": [{"path": f"{base}/asked", "write": True, "real": "",
-                          "missing": False}], "stopped": False,
-                "linked": [(f"{base}/l{n}", True) for n in range(1, 5)]}
-        typed = iter(["1 3", "2-4", "y"])
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", next(typed)))
-        answer, chosen = cmds.ask_review(plan, "Claude", "", True)
-        assert (answer, chosen) == ("y", {1, 2, 4}), \
-            "a number typed twice is unticked again"
-        out = capsys.readouterr().out
-        assert "  1 [x] read+write" in out and "  2 [ ] read+write" in out
-        assert "and the 3 ticked linked places" in out
-        cmds.apply_plan("/p", plan, "y", chosen)
-        assert [path for path, _ in box.granted("/p")] == [
-            f"{base}/asked", f"{base}/l1", f"{base}/l2", f"{base}/l4"]
-        cmds.apply_plan("/q", plan, "r", {3})
-        assert box.granted("/q") == [(f"{base}/asked", False),
-                                     (f"{base}/l3", False)]
-
     def test_what_is_typed_is_numbers_or_it_is_an_answer(self, sticky):
         numbers_in = sticky.commands.numbers_in
         assert numbers_in("1, 3 5-7", 6) == {1, 3, 5, 6}
@@ -2455,62 +2421,120 @@ class TestTheReview:
         plan = cmds.grant_plan([(f"{base}/a", False), (f"{base}/b", False)])
         assert plan["linked"] == [(f"{base}/far", False)]
 
-    def test_a_search_you_stopped_says_so(self, sticky):
-        plan = {"rows": [], "stopped": True, "linked": []}
-        assert any("you stopped the search" in line
-                   for line in sticky.commands.plan_lines(plan))
-
-    def test_m_turns_the_page_and_comes_back_round(self, sticky, monkeypatch,
-                                                   capsys):
-        cmds = sticky.commands
-        plan = {"rows": [{"path": "/a", "write": False, "real": "",
-                          "missing": False}], "stopped": False,
-                "linked": [(f"/p/{n:02}", False) for n in range(15)]}
-        typed = iter(["m", "m", "a"])
+    def screen(self, cmds, monkeypatch, typed, lines=60):
+        answers = iter(typed)
         monkeypatch.setattr(cmds.shutil, "get_terminal_size",
-                            lambda *a: os.terminal_size((100, 60)))
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", next(typed)))
-        assert cmds.ask_review(plan, "Claude", "", True) == ("a", set())
-        out = capsys.readouterr().out
-        assert "showing 1-10 of 15" in out and "showing 11-15 of 15" in out
-        assert out.count("showing 1-10 of 15") == 2, "and round again"
-        assert "a  allow them and all 15 linked places" in out
+                            lambda *a: os.terminal_size((100, lines)))
+        monkeypatch.setattr(cmds, "prompt_line", lambda prompt, initial="":
+                            ("save", next(answers)))
 
-    def test_each_answer_lets_in_what_it_says(self, sticky, box, tree):
+    def clean(self, capsys):
+        import re
+        return " ".join(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "",
+                               capsys.readouterr().out).split())
+
+    def rows(self, n):
+        return [{"group": "asked for", "label": f"/p/{k:02}", "mode": "read",
+                 "note": "", "on": False, "write": False, "held": False,
+                 "missing": False} for k in range(n)]
+
+    def test_every_row_has_a_number_and_any_of_them_can_be_refused(
+            self, sticky, box, tree, monkeypatch, capsys):
+        """A drive asked for whole beside the one folder that is wanted."""
         cmds = sticky.commands
         plan = cmds.grant_plan([(f"{tree}/default/env", False),
                                 (f"{tree}/runs", True)])
-        rows, problem = cmds.apply_plan("/p", plan, "y")
-        assert not problem
-        assert box.granted("/p") == [(f"{tree}/default/env", False),
-                                     (f"{tree}/runs", True)]
-        cmds.apply_plan("/q", plan, "a")
-        assert (f"{tree}/weights", False) in box.granted("/q"), \
-            "all is the links too"
-        cmds.apply_plan("/r", plan, "r")
-        assert all(not write for _, write in box.granted("/r")), \
-            "read-only whatever was asked"
+        items = cmds.plan_items(plan)
+        self.screen(cmds, monkeypatch, ["1", "3", "y"])
+        answer, checked = cmds.checklist("Claude asks for access", "the env",
+                                         items, "It restarts.", asked=True)
+        assert (answer, checked) == ("y", {2, 3})
+        out = self.clean(capsys)
+        assert "1 [x] read" in out and "3 [ ] read" in out
+        assert "y apply: 2 of 3 ticked" in out and "(the env)" in out
+        done = cmds.apply_items("/p", items, checked)
+        assert box.granted("/p") == [(f"{tree}/runs", True),
+                                     (f"{tree}/weights", False)]
+        assert done["refused"] == [f"{tree}/default/env"]
 
-    def test_the_question_says_what_a_yes_costs(self, sticky, tree,
-                                                monkeypatch, capsys):
+    def test_what_is_granted_now_is_on_the_list_and_can_be_taken_back(
+            self, sticky, box, tree):
+        cmds = sticky.commands
+        box.grant("/p", f"{tree}/runs", True)
+        box.grant("/p", f"{tree}/weights", False)
+        plan = cmds.grant_plan([(f"{tree}/runs", True),
+                                (f"{tree}/default/env", False)])
+        items = cmds.plan_items(plan, box.granted("/p"))
+        assert [(item["group"], item["label"], item["on"])
+                for item in items] == [
+            ("granted now", f"{tree}/runs", True),
+            ("granted now", f"{tree}/weights", True),
+            ("asked for", f"{tree}/default/env", True)], \
+            "held already is the held row, not a second one"
+        done = cmds.apply_items("/p", items, {2, 3})
+        assert done["withdrawn"] == [f"{tree}/runs"]
+        assert done["granted"] == [(f"{tree}/default/env", False)]
+        assert box.granted("/p") == [(f"{tree}/weights", False),
+                                     (f"{tree}/default/env", False)]
+
+    def test_a_and_r_and_an_answer_that_changes_nothing(self, sticky, box,
+                                                        tree, monkeypatch):
         cmds = sticky.commands
         plan = cmds.grant_plan([(f"{tree}/default/env", True)])
+        items = cmds.plan_items(plan)
+        self.screen(cmds, monkeypatch, ["a"])
+        answer, checked = cmds.checklist("t", "", items)
+        assert (answer, checked) == ("a", {1, 2}), "all is the links too"
+        cmds.apply_items("/r", items, checked, read_only=True)
+        assert all(not write for _, write in box.granted("/r"))
+        done = cmds.apply_items("/n", items, set())
+        assert box.granted("/n") == [] and not done["granted"]
+
+    def test_a_long_list_comes_ten_at_a_time_and_m_goes_round(
+            self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        self.screen(cmds, monkeypatch, ["m", "m", "m", "n"])
+        cmds.checklist("t", "", self.rows(23))
+        out = self.clean(capsys)
+        assert "showing 1-10 of 23" in out and "showing 21-23 of 23" in out
+        assert out.count("showing 1-10 of 23") == 2, "and round again"
+        assert "21 [ ] read /p/20" in out
+
+    def test_a_short_pane_shows_fewer_rows_and_the_short_warning(
+            self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        self.screen(cmds, monkeypatch, ["n"], lines=18)
+        cmds.checklist("t", "", self.rows(30), "A long warning.", "Short.")
+        out = capsys.readouterr().out
+        assert len(out.split("\n")) <= 18 + 1
+        assert "showing 1-3 of 30" in out and "Short." in out
+        assert "A long warning." not in out
+
+    def test_a_sentence_is_not_an_answer_and_esc_cancels(
+            self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        self.screen(cmds, monkeypatch, ["yes please run the tests", "y"])
+        assert cmds.checklist("t", "", self.rows(1))[0] == "y"
+        assert "is not one of the answers" in capsys.readouterr().out
         monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", "a"))
-        assert cmds.ask_review(plan, "Claude", "the env", True)[0] == "a"
-        import re
-        out = " ".join(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "",
-                              capsys.readouterr().out).split())
-        assert "everything the agent started in it is stopped" in out
-        assert "a allow them and all 1 linked place" in out
-        assert "r allow, but read-only" in out and "(the env)" in out
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", ""))
-        assert cmds.ask_review(plan, "Claude", "", False) == ("", set()), \
-            "Enter alone decides later"
-        assert "restarts this tab" not in capsys.readouterr().out, \
-            "and an unfenced tab has nothing to restart"
+                            lambda prompt, initial="": ("cancel", ""))
+        assert cmds.checklist("t", "", self.rows(1))[0] == "q"
+        self.screen(cmds, monkeypatch, [""])
+        assert cmds.checklist("t", "", self.rows(1))[0] == "", "later"
+
+    def test_p_adds_a_path_to_the_list(self, sticky, monkeypatch):
+        cmds = sticky.commands
+        self.screen(cmds, monkeypatch, ["p", "y"])
+        extra = dict(self.rows(1)[0], label="/typed", on=True)
+        answer, checked = cmds.checklist("t", "", self.rows(2),
+                                         add=lambda: [extra])
+        assert (answer, checked) == ("y", {3})
+
+    def test_a_search_you_stopped_says_so(self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        self.screen(cmds, monkeypatch, ["n"])
+        cmds.checklist("t", "", self.rows(1), stopped=True)
+        assert "You stopped the search" in capsys.readouterr().out
 
     def test_the_key_opens_the_review_in_a_floating_pane(self, sticky,
                                                          monkeypatch):
@@ -2629,60 +2653,25 @@ class TestTheHostDoesNotTrustAFencedHome:
         assert said[0][-1] == "sticky: may now reach /a/##{pid}"
 
 
-class TestAnsweringWithoutBeingAsked:
-    """The review opens by itself, so it can arrive under the hands of
-    somebody typing to the agent."""
-
-    PLAN = {"rows": [{"path": "/a", "write": True, "real": "",
-                      "missing": False}], "stopped": False, "linked": []}
-
-    def test_a_sentence_is_not_an_answer(self, sticky, monkeypatch, capsys):
-        cmds = sticky.commands
-        typed = iter(["yes please run the tests", "y"])
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", next(typed)))
-        assert cmds.ask_review(self.PLAN, "Claude", "", True)[0] == "y"
-        assert "is not one of the answers" in capsys.readouterr().out
-
-    def test_esc_and_q_cancel_the_request(self, sticky, monkeypatch):
-        cmds = sticky.commands
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("cancel", ""))
-        assert cmds.ask_review(self.PLAN, "Claude", "", True)[0] == "q"
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", "q"))
-        assert cmds.ask_review(self.PLAN, "Claude", "", True)[0] == "q"
-
-
 class TestTheAgentIsToldTheOutcome:
 
-    PLAN = {"rows": [{"path": "/data", "write": False, "real": "",
-                      "missing": False},
-                     {"path": "/runs", "write": True, "real": "",
-                      "missing": False},
-                     {"path": "/gone", "write": False, "real": "",
-                      "missing": True}],
-            "stopped": False,
-            "linked": [("/far/one", False), ("/far/two", False)]}
+    DONE = {"granted": [("/data", False), ("/runs", True)],
+            "withdrawn": ["/old"], "refused": ["/media/all"], "problem": ""}
 
     def test_what_it_has_and_what_it_has_not(self, sticky):
-        text = sticky.commands.outcome_text(
-            self.PLAN, [("/data", False), ("/runs", True), ("/far/one", False)],
-            "y")
+        text = sticky.commands.outcome_text(self.DONE, True, 2)
         assert "\n" not in text, "one line: it goes into an input box"
         assert "/data (read-only)" in text and "/runs (read+write)" in text
-        assert "Not available: /gone." in text
-        assert "Not approved: 1 place" in text and "/far/two" in text
+        assert "withdrawn from: /old." in text
+        assert "Not approved: /media/all." in text
+        assert "2 places that links inside lead to were not approved" in text
         assert "anything you had running is stopped" in text
 
-    def test_read_only_is_said(self, sticky):
-        text = sticky.commands.outcome_text(
-            self.PLAN, [("/data", False), ("/runs", False)], "r")
-        assert "Write access was not approved" in text
-
     def test_a_refusal_says_nothing_was_restarted(self, sticky):
-        text = sticky.commands.outcome_text(self.PLAN, [], "n")
-        assert "not approved: /data, /runs, /gone" in text
+        text = sticky.commands.outcome_text(
+            {"granted": [], "withdrawn": [], "refused": ["/data", "/runs"],
+             "problem": ""}, False)
+        assert "Not approved: /data, /runs." in text
         assert "nothing was restarted" in text
 
     def test_it_is_typed_into_the_box_and_not_sent(self, sticky):
@@ -2711,28 +2700,6 @@ class TestTheAgentIsToldTheOutcome:
         sent.clear()
         assert prefill(Tm([["no box here"]] * 3), "%1", "x", wait=0) is False
         assert sent == []
-
-
-class TestTheReviewFitsItsPane:
-
-    def test_the_paths_stay_on_screen_in_a_short_pane(self, sticky,
-                                                      monkeypatch, capsys):
-        """A question whose first rows have scrolled away is a question
-        about paths nobody can see: the link list gives way, then the
-        spacing and the wording."""
-        cmds = sticky.commands
-        plan = {"rows": [{"path": "/asked/for", "write": True, "real": "",
-                          "missing": False}], "stopped": False,
-                "linked": [(f"/p/{n:02}", False) for n in range(30)]}
-        monkeypatch.setattr(cmds.shutil, "get_terminal_size",
-                            lambda *a: os.terminal_size((80, 16)))
-        monkeypatch.setattr(cmds, "prompt_line",
-                            lambda prompt, initial="": ("save", "n"))
-        cmds.ask_review(plan, "Claude", "", True)
-        out = capsys.readouterr().out
-        assert len(out.split("\n")) <= 16 + 1
-        assert "/asked/for" in out and "showing 1-3 of 30" in out
-        assert "m  show the next 3 linked places" in out
 
 
 class TestTheRecipeFollowsStickyUntilYouEditIt:
@@ -2789,3 +2756,38 @@ class TestTheStoreIsMovedOffANetworkDrive:
                             lambda fence: ("/net/store", conf))
         assert "system reset" in box.move_store(box.PODMAN,
                                                 f"{tmp_path}/t")
+
+
+class TestAContainerGetsItsToolsFromOutsideItsHome:
+    """The agent arranges its home, so the host writes nothing of its own
+    there: the script and the note are mounted read-only from a directory no
+    fence can write."""
+
+    def test_the_script_and_the_note_are_read_only_mounts(self, box, sticky):
+        args = box.tool_args(box.DOCKER, "claude")
+        tools = box.tools_dir()
+        assert f"{tools}/sticky-request:/usr/local/bin/sticky-request:ro" \
+            in args
+        assert f"{tools}/brief.md:/etc/claude-code/CLAUDE.md:ro" in args
+        assert os.access(f"{tools}/sticky-request", os.X_OK)
+        note = open(f"{tools}/brief.md").read()
+        assert "    sticky-request /path" in note and "~/bin" not in note
+        assert not tools.startswith(box.agent_home("claude"))
+
+    def test_codex_reads_its_note_over_the_file_in_its_home(self, box):
+        args = box.tool_args(box.PODMAN, "codex")
+        assert any(arg.endswith(":/home/agent/.codex/AGENTS.md:ro")
+                   for arg in args)
+
+    def test_a_container_line_carries_them_and_its_home_is_left_alone(
+            self, box, sticky, tmp_path):
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        assert "/usr/local/bin/sticky-request:ro" in line
+        box.make_home(line)
+        home = box.home_of(line)
+        assert os.path.isdir(home)
+        assert not os.path.exists(os.path.join(home, "bin")), \
+            "nothing of sticky's is written into it"
+
+    def test_a_namespace_has_no_mounts_to_give(self, box):
+        assert box.tool_args(box.BWRAP, "claude") == []

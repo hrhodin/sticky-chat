@@ -3211,66 +3211,243 @@ def grant_plan(items: list[tuple[str, bool]], links: bool = True,
     return {"rows": kept, "linked": linked, "stopped": stopped}
 
 
-# How many linked places the review shows at a time.
-LINKS_SHOWN = 10
+# How many rows of a checklist are shown at a time, at most.
+ROWS_SHOWN = 10
+
+GROUP_HELD, GROUP_ASKED, GROUP_LINKED = (
+    "granted now", "asked for", "reached by links inside those")
 
 
-def plan_lines(plan: dict, start: int | None = 0,
-               checked: set | None = None,
-               page: int | None = None) -> list[str]:
-    """The plan, as it is shown: one row per path, with what it is a link
-    to on the same row, then where the links inside lead - ten at a time
-    from `start`, or every one of them when `start` is None. With `checked`
-    each linked place carries its number and a box, ticked if its number is
-    in the set."""
-    lines = []
+def plan_items(plan: dict, held: list | tuple = ()) -> list[dict]:
+    """The plan and what the project already holds, as rows of one
+    checklist: what is granted now, ticked; what was asked for, ticked; and
+    where links inside those lead, not ticked.
+
+    A row is `group`, `label`, `mode`, `note` and `on` - nothing in it is
+    about paths, so the same list can hold a host or a repository - plus
+    what applying it needs: `write`, `held`, `missing`. Something asked for
+    that is already held with as much permission is the held row and no
+    second one.
+    """
+    def mode(write):
+        return "read+write" if write else "read"
+
+    have = dict(held)
+    items = [{"group": GROUP_HELD, "label": path, "mode": mode(write),
+              "note": "", "on": True, "write": write, "held": True,
+              "missing": False} for path, write in held]
     for row in plan["rows"]:
-        mode = "read+write" if row["write"] else "read      "
-        lines.append(f"  {mode}  {row['path']}"
-                     + (f"  = symlink to {row['real']}" if row["real"] else "")
-                     + ("   (not there)" if row["missing"] else ""))
-    linked = plan["linked"]
-    if linked or plan["stopped"]:
-        lines.append("")
-        lines.append(f"  links inside lead to {len(linked)} other "
-                     f"place{'s' if len(linked) != 1 else ''}"
-                     + (" - you stopped the search, so there may be more"
-                        if plan["stopped"] else "") + ":")
-        page = page or LINKS_SHOWN
-        shown = linked if start is None else linked[start:start + page]
-        first = 0 if start is None else start
-        for n, (place, write) in enumerate(shown, first + 1):
-            box = "" if checked is None else (
-                f"{n:>3} [{'x' if n in checked else ' '}] ")
-            lines.append(f"  {box}{'read+write' if write else 'read      '}"
-                         f"  {place}")
-        if start is not None and len(linked) > page:
-            lines.append(f"  {'':<10}  showing {start + 1}-"
-                         f"{start + len(shown)} of {len(linked)}")
+        if have.get(row["path"], False) >= row["write"] \
+                and row["path"] in have:
+            continue
+        items.append({
+            "group": GROUP_ASKED, "label": row["path"],
+            "mode": mode(row["write"]),
+            "note": ("(not there)" if row["missing"] else
+                     f"= symlink to {row['real']}" if row["real"] else ""),
+            "on": not row["missing"], "write": row["write"], "held": False,
+            "missing": row["missing"]})
+    for place, write in plan["linked"]:
+        if place not in have:
+            items.append({"group": GROUP_LINKED, "label": place,
+                          "mode": mode(write), "note": "", "on": False,
+                          "write": write, "held": False, "missing": False})
+    return items
+
+
+def item_lines(items: list[dict], checked: set | None = None,
+               start: int = 0, page: int | None = None) -> list[str]:
+    """The rows, numbered through, under the heading of their group.
+    `page` rows from `start`, or all of them; a box when `checked` is given,
+    ticked for the numbers in it."""
+    shown = items[start:start + page] if page else items
+    wide = max([len(item["mode"]) for item in items] or [0])
+    lines, group = [], None
+    for n, item in enumerate(shown, start + 1):
+        if item["group"] != group:
+            group = item["group"]
+            lines.append(f"  {DIM}{group}{RESET}")
+        box = "" if checked is None else (
+            "    " if item["missing"] else
+            f"[{'x' if n in checked else ' '}] ")
+        lines.append(f"  {n:>3} {box}{item['mode']:<{wide}}  {item['label']}"
+                     + (f"  {item['note']}" if item["note"] else ""))
+    if page and len(items) > page:
+        lines.append(f"  {DIM}showing {start + 1}-{start + len(shown)} of "
+                     f"{len(items)}{RESET}")
     return lines
 
 
-def apply_plan(project: str, plan: dict, answer: str,
-               chosen: set | None = None) -> tuple[list, str]:
-    """Write down what was allowed. What went on the list, and any problem.
+def numbers_in(text: str, top: int) -> set[int] | None:
+    """The numbers somebody typed to tick rows: `3`, `1 4 7`, `2,5`, `3-6`.
+    None if what was typed is not numbers at all, so that a letter is still
+    an answer."""
+    words = text.replace(",", " ").split()
+    if not words:
+        return None
+    found: set[int] = set()
+    for word in words:
+        low, dash, high = word.partition("-")
+        if not low.isdigit() or (dash and not high.isdigit()):
+            return None
+        found.update(range(int(low), int(high if dash else low) + 1))
+    return {n for n in found if 1 <= n <= top}
 
-    `y` is the paths that were asked for and the linked places ticked by
-    number, `a` those and every linked place, `r` is `y` read-only whatever
-    was asked.
+
+def checklist(title: str, why: str, items: list[dict], warning: str = "",
+              short_warning: str = "", asked: bool = False,
+              add=None, stopped: bool = False) -> tuple[str, set]:
+    """Show numbered rows with boxes and take one answer: `y`, `a`, `r`,
+    `n`, or "" for later - and the numbers ticked when it was given.
+
+    The one screen permissions are changed on, whatever they are
+    permissions for. Rows that are `on` start ticked; typing numbers ticks
+    and unticks; `y` applies what is ticked, `a` ticks everything first, `r`
+    applies it read-only, `n` (or Esc, or `q`) changes nothing. `add`, when
+    given, is called for `p` and returns rows to put on the list.
+
+    Typed and entered rather than a bare keypress, and taken only when it is
+    exactly an answer: the screen can open by itself under the hands of
+    somebody typing to the agent, and a sentence that begins with `y` must
+    not open a disk. Enter on an empty line puts it off.
+
+    Fitted to the pane, because a question whose first rows have scrolled
+    off the top is a question about rows nobody can see: ten rows at a time
+    at most, fewer in a short pane, and the short warning there too.
     """
-    rows = [(row["path"], row["write"] and answer != "r")
-            for row in plan["rows"] if not row["missing"]]
-    if answer == "a":
-        rows += plan["linked"]
-    else:
-        rows += [(place, write and answer != "r")
-                 for n, (place, write) in enumerate(plan["linked"], 1)
-                 if n in (chosen or ())]
-    for path, write in rows:
-        problem = grant(project, path, write)
-        if problem:
-            return rows, problem
-    return rows, ""
+    checked = {n for n, item in enumerate(items, 1) if item["on"]}
+    start, note = 0, ""
+    while True:
+        can = [n for n, item in enumerate(items, 1) if not item["missing"]]
+        fresh_writes = any(item["write"] and not item["held"]
+                           for item in items)
+        height = shutil.get_terminal_size().lines
+        width = max(40, terminal_width() - 4)
+        tight = height < 26
+        head = ["" if not tight else None,
+                f"  {BOLD}{title}{RESET}"
+                + (f"  {DIM}({truncate(why, max(10, width - len(title) - 6))})"
+                   f"{RESET}" if why else ""),
+                "" if not tight else None]
+        said = short_warning if tight and short_warning else warning
+        warn = [f"  {COL_PENDING}{line}{RESET}"
+                for line in wrap(said, width, 4)] if said else []
+        if stopped:
+            warn.append(f"  {COL_PENDING}You stopped the search for links, "
+                        f"so there may be more.{RESET}")
+        keys = [f"  y  apply: {len(checked)} of {len(can)} ticked",
+                "  a  tick everything and apply"]
+        if fresh_writes:
+            keys.append("  r  apply, but what is new read-only")
+        keys.append("  n  refuse the request, change nothing   (Esc, q)"
+                    if asked else "  n  change nothing   (Esc, q)")
+        keys.append("  1 2 3  tick or untick by number (also 2-5)")
+        if add:
+            keys.append("  p  add a path")
+        fixed = [line for line in head if line is not None] + warn + keys
+        page = max(3, min(ROWS_SHOWN, height - len(fixed) - 9))
+        pages = len(items) > page
+        if pages:
+            keys.append(f"  m  show the next {page} rows")
+        keys.append(f"  {DIM}Enter alone decides later{RESET}")
+        if note:
+            keys.append(f"  {COL_PENDING}{note}{RESET}")
+        start = start if start < len(items) else 0
+        gap = [] if tight else [""]
+        print("\033[2J\033[H", end="")
+        print("\n".join([*(line for line in head if line is not None),
+                         *item_lines(items, checked, start,
+                                     page if pages else None),
+                         *gap, *warn, *(gap if warn else []), *keys, *gap]))
+        outcome, typed = prompt_line("  answer> ", "")
+        if outcome == "cancel":
+            return "q", checked
+        if outcome != "save":
+            return "", checked
+        typed, note = typed.strip().lower(), ""
+        picked = numbers_in(typed, len(items))
+        if picked is not None:
+            checked ^= {n for n in picked if n in can}
+            continue
+        if typed == "m" and pages:
+            start = start + page if start + page < len(items) else 0
+            continue
+        if typed == "p" and add:
+            for item in add() or []:
+                if not any(item["label"] == old["label"] for old in items):
+                    items.append(item)
+                    if item["on"]:
+                        checked.add(len(items))
+            continue
+        if typed == "a":
+            return "a", set(can)
+        if typed == "r" and not fresh_writes:
+            typed = "y"
+        if typed in ("", "y", "r", "n", "q"):
+            return typed, checked
+        note = f"“{typed[:20]}” is not one of the answers above"
+
+
+def apply_items(project: str, items: list[dict], checked: set,
+                read_only: bool = False) -> dict:
+    """Make the project's list what is ticked. What was `granted`, what was
+    `withdrawn`, what was asked for and `refused`, and any `problem`.
+
+    A held row unticked is taken back; a row not held and ticked is
+    granted, read-only if that was the answer; anything else is left as it
+    is, so an answer that changes nothing writes nothing.
+    """
+    done = {"granted": [], "withdrawn": [], "refused": [], "problem": ""}
+    for n, item in enumerate(items, 1):
+        ticked = n in checked and not item["missing"]
+        if item["held"]:
+            if not ticked and revoke(project, item["label"]):
+                done["withdrawn"].append(item["label"])
+        elif ticked:
+            write = item["write"] and not read_only
+            problem = grant(project, item["label"], write)
+            if problem:
+                done["problem"] = f"{item['label']}: {problem}"
+                return done
+            done["granted"].append((item["label"], write))
+        elif item["group"] == GROUP_ASKED:
+            done["refused"].append(item["label"])
+    return done
+
+
+def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
+    """What to tell the agent about its request, in one line: what it has
+    now, what was taken back, and what it asked for and did not get.
+
+    One line because it goes into an input box, where a newline is either
+    a send or a mess. Long lists are counted rather than spelled out: the
+    agent can look, and the line is for a person to read before sending.
+    """
+    def some(paths, cap=6):
+        return ", ".join(paths[:cap]) + (f" and {len(paths) - cap} more"
+                                         if len(paths) > cap else "")
+
+    parts = []
+    if done["granted"]:
+        parts.append("You can now reach: " + some(
+            [f"{path} ({'read+write' if write else 'read-only'})"
+             for path, write in done["granted"]]) + ".")
+    if done["withdrawn"]:
+        parts.append("Access was withdrawn from: "
+                     + some(done["withdrawn"]) + ".")
+    if done["refused"]:
+        parts.append("Not approved: " + some(done["refused"]) + ".")
+    if linked_left:
+        parts.append(f"{linked_left} place"
+                     f"{'s' if linked_left != 1 else ''} that links inside "
+                     f"lead to {'was' if linked_left == 1 else 'were'} not "
+                     f"approved; those links will not resolve.")
+    if restarted:
+        return ("sticky: your access changed and this tab was restarted, "
+                "so anything you had running is stopped. " + " ".join(parts))
+    return ("sticky: your access request was answered. " + " ".join(parts)
+            + " Nothing changed and nothing was restarted; carry on "
+              "without these or say what you need them for.")
 
 
 def cmd_grant(args) -> int:
@@ -3357,49 +3534,95 @@ def cmd_grant(args) -> int:
     waiting = requests_for(home, project)
     approve = (getattr(args, "approve", None) or "").strip().lower()
 
-    if getattr(args, "review", False) or approve:
-        items, why = asked_for(waiting), "; ".join(
-            dict.fromkeys(r["why"] for r in waiting if r["why"]))
-        who = agent.short if agent else "the agent"
-        if getattr(args, "review", False) and not items:
-            print(f"\n  Nothing has been asked for. Let {who} read which "
-                  f"path?  (Esc cancels)\n")
-            outcome, typed = prompt_line("  path> ", "",
-                                         complete=complete_path)
-            if outcome != "save" or not typed.strip():
-                return 0
-            items = [(typed.strip(), False)]
-        if not items:
-            say("nothing is waiting to be answered")
-            return 1
-        def counting(seen: int) -> None:
-            print(f"\r  looking for links inside: {seen} entries "
-                  f"(Ctrl-C stops the search)   ", end="", flush=True)
+    def counting(seen: int) -> None:
+        print(f"\r  looking for links inside: {seen} entries "
+              f"(Ctrl-C stops the search)   ", end="", flush=True)
 
-        plan = grant_plan(items, progress=None if approve else counting)
-        answer, chosen = approve, set()
-        if not answer:
-            answer, chosen = ask_review(plan, who, why, fenced)
-        if answer not in ("y", "a", "r"):
-            if answer in ("n", "q"):
-                for request in waiting:
-                    settle(request)
-                say("refused: nothing was granted")
-                if waiting and tm and pane:
-                    # The agent is still there, waiting to hear: no restart
-                    # happened, so the box is on screen now.
-                    prefill(tm, pane, outcome_text(plan, [], answer), 0)
-            return 0
-        rows, problem = apply_plan(project, plan, answer, chosen)
-        if problem:
-            say(problem)
+    who = agent.short if agent else "the agent"
+
+    def typed_path() -> list[dict]:
+        """`p`: a path somebody types, as rows for the list."""
+        print(f"\n  Let {who} reach which path?  (Esc cancels)\n")
+        outcome, typed = prompt_line("  path> ", "", complete=complete_path)
+        if outcome != "save" or not typed.strip():
+            return []
+        outcome, mode = prompt_line("  write too? y/N> ", "")
+        write = outcome == "save" and mode.strip().lower().startswith("y")
+        return plan_items(grant_plan([(typed.strip(), write)],
+                                     progress=counting))
+
+    def finish(done: dict, linked_left: int = 0) -> int:
+        """After an answer: say it, restart if anything changed, and put
+        the outcome in the agent's box."""
+        if done["problem"]:
+            say(done["problem"])
             return 1
         for request in waiting:
             settle(request)
-        return restart(f"{project} may now reach " + ", ".join(
-            f"{path} ({'read+write' if write else 'read'})"
-            for path, write in rows),
-            outcome_text(plan, rows, answer) if waiting else "")
+        changed = bool(done["granted"] or done["withdrawn"])
+        told = bool(waiting or done["withdrawn"])
+        if not changed:
+            say("refused: nothing was granted" if done["refused"]
+                else "nothing changed")
+            if waiting and tm and pane:
+                # The agent is still there, waiting to hear: no restart
+                # happened, so the box is on screen now.
+                prefill(tm, pane, outcome_text(done, False), 0)
+            return 0
+        parts = []
+        if done["granted"]:
+            parts.append(f"{project} may now reach " + ", ".join(
+                f"{path} ({'read+write' if write else 'read'})"
+                for path, write in done["granted"]))
+        if done["withdrawn"]:
+            parts.append("taken back: " + ", ".join(done["withdrawn"]))
+        return restart("; ".join(parts),
+                       outcome_text(done, True, linked_left)
+                       if told and fenced else "")
+
+    if getattr(args, "review", False) or approve:
+        why = "; ".join(dict.fromkeys(r["why"] for r in waiting if r["why"]))
+        held = granted(project)
+        plan = grant_plan(asked_for(waiting),
+                          progress=None if approve else counting)
+        items = plan_items(plan, held)
+        if approve:
+            if not waiting:
+                say("nothing is waiting to be answered")
+                return 1
+            answer = approve
+            checked = {n for n, item in enumerate(items, 1)
+                       if not item["missing"] and (
+                           item["held"]
+                           or (answer in ("y", "a", "r")
+                               and item["group"] == GROUP_ASKED)
+                           or (answer == "a"
+                               and item["group"] == GROUP_LINKED))}
+        else:
+            if not items:
+                items = typed_path()
+                if not items:
+                    return 0
+            answer, checked = checklist(
+                f"{who} asks for access" if waiting
+                else f"Permissions of {os.path.basename(project) or project}",
+                why, items,
+                "Applying a change restarts this tab. The conversation "
+                "resumes, but everything the agent started in it is "
+                "stopped: running jobs, watchers, scheduled checks."
+                if fenced else "",
+                "A change restarts this tab and stops what the agent "
+                "started in it." if fenced else "",
+                asked=bool(waiting), add=typed_path,
+                stopped=plan["stopped"])
+        if answer == "":
+            return 0
+        if answer in ("n", "q"):
+            checked = {n for n, item in enumerate(items, 1) if item["held"]}
+        done = apply_items(project, items, checked, read_only=answer == "r")
+        left = len([1 for n, item in enumerate(items, 1)
+                    if item["group"] == GROUP_LINKED and n not in checked])
+        return finish(done, left if done["granted"] else 0)
 
     path = (args.path or "").strip()
     if not path:
@@ -3421,177 +3644,17 @@ def cmd_grant(args) -> int:
     if plan["rows"][0]["missing"]:
         say(f"no such path: {plan['rows'][0]['path']}")
         return 1
-    rows, problem = apply_plan(
-        project, plan, "a" if getattr(args, "links", False) else "y")
-    if problem:
-        say(problem)
+    items = plan_items(plan)
+    done = apply_items(project, items,
+                       {n for n, item in enumerate(items, 1)})
+    if done["problem"]:
+        say(done["problem"])
         return 1
     if not tm:
-        print("\n".join(plan_lines(plan, None)))
+        print("\n".join(item_lines(items)))
     return restart(f"{project} may now reach " + ", ".join(
         f"{where} ({'read+write' if write else 'read'})"
-        for where, write in rows))
-
-
-def outcome_text(plan: dict, rows: list, answer: str) -> str:
-    """What to tell the agent about its request, in one line: what it has
-    now, and what it asked for or could have had that it does not.
-
-    One line because it goes into an input box, where a newline is either
-    a send or a mess. Long lists are counted rather than spelled out: the
-    agent can look, and the line is for a person to read before sending.
-    """
-    def listed(pairs, cap=6):
-        said = [f"{path} ({'read+write' if write else 'read-only'})"
-                for path, write in pairs[:cap]]
-        return ", ".join(said) + (f" and {len(pairs) - cap} more"
-                                  if len(pairs) > cap else "")
-
-    got = {path for path, _ in rows}
-    asked = [(row["path"], row["write"]) for row in plan["rows"]]
-    refused = [path for path, _ in asked if path not in got]
-    links = [path for path, _ in plan["linked"] if path not in got]
-    if not rows:
-        return ("sticky: your access request was not approved: "
-                + ", ".join(refused[:6])
-                + (f" and {len(refused) - 6} more" if len(refused) > 6 else "")
-                + ". Nothing changed and nothing was restarted; carry on "
-                  "without these paths or say what you need them for.")
-    parts = [f"sticky: access approved and this tab was restarted, so "
-             f"anything you had running is stopped. You can now reach: "
-             f"{listed(rows)}."]
-    if answer == "r" and any(write for _, write in asked):
-        parts.append("Write access was not approved; these are read-only.")
-    if refused:
-        parts.append("Not available: " + ", ".join(refused[:6])
-                     + (f" and {len(refused) - 6} more"
-                        if len(refused) > 6 else "") + ".")
-    if links:
-        parts.append(f"Not approved: {len(links)} place"
-                     f"{'s' if len(links) != 1 else ''} that links inside "
-                     f"lead to ("
-                     + ", ".join(links[:4])
-                     + (f" and {len(links) - 4} more" if len(links) > 4
-                        else "") + "); those links will not resolve.")
-    return " ".join(parts)
-
-
-def numbers_in(text: str, top: int) -> set[int] | None:
-    """The numbers somebody typed to tick linked places: `3`, `1 4 7`,
-    `2,5`, `3-6`. None if what was typed is not numbers at all, so that a
-    letter is still an answer."""
-    words = text.replace(",", " ").split()
-    if not words:
-        return None
-    found: set[int] = set()
-    for word in words:
-        low, dash, high = word.partition("-")
-        if not low.isdigit() or (dash and not high.isdigit()):
-            return None
-        found.update(range(int(low), int(high if dash else low) + 1))
-    return {n for n in found if 1 <= n <= top}
-
-
-def ask_review(plan: dict, who: str, why: str,
-               fenced: bool) -> tuple[str, set]:
-    """Show the plan and take one answer: y, a, r, n, or "" for later - and
-    which linked places were ticked on the way to it.
-
-    Everything an answer would let in is on screen before the question, and
-    what the answer costs is said above the keys: a yes restarts the tab,
-    and that stops whatever the agent had running in it.
-
-    Typed and entered rather than a bare keypress, and taken only when it is
-    exactly an answer. This prompt opens by itself when the agent asks, so
-    it can arrive under the hands of somebody typing to the agent - and a
-    sentence that happens to begin with `y` must not open a disk. Esc, or
-    `q`, cancels the request: nothing is granted and it is not asked again.
-    Enter on an empty line puts it off, and it stays on the sidebar.
-
-    The linked places are numbered, and typing numbers ticks them: `y` then
-    means the paths and the ticked places, which is the answer between
-    "none of the links" and "all of them" that a list of thirty needs.
-    """
-    start, linked, checked, note = 0, plan["linked"], set(), ""
-    writes = any(row["write"] for row in plan["rows"])
-    count = len([row for row in plan["rows"] if not row["missing"]])
-    while True:
-        # Fitted to the pane, because a question whose first rows have
-        # scrolled off the top is a question about paths nobody can see.
-        # The list of links gives way first, down to three at a time; then
-        # the spacing and the wording, which say the same in fewer rows.
-        height = shutil.get_terminal_size().lines
-        width = max(40, terminal_width() - 4)
-        page, tight = LINKS_SHOWN, False
-        while True:
-            pages = len(linked) > page
-            head = [f"  {BOLD}{who} asks for access{RESET}"
-                    + (f"  {DIM}({truncate(why, width - 30)}){RESET}"
-                       if why else "")]
-            body = plan_lines(plan, start, checked, page)
-            warn = []
-            if fenced:
-                warn = [f"  {COL_PENDING}{line}{RESET}" for line in wrap(
-                    "Allowing restarts this tab and stops what the agent "
-                    "started in it." if tight else
-                    "Allowing restarts this tab. The conversation resumes, "
-                    "but everything the agent started in it is stopped: "
-                    "running jobs, watchers, scheduled checks.", width, 4)]
-            ticked = (f" and the {len(checked)} ticked linked "
-                      f"place{'s' if len(checked) != 1 else ''}"
-                      if checked else "")
-            keys = [f"  y  allow the {count} path{'s' if count != 1 else ''} "
-                    f"listed first{ticked}"]
-            if linked:
-                keys.append(f"  a  allow them and all {len(linked)} linked "
-                            f"place{'s' if len(linked) != 1 else ''}")
-            if writes:
-                keys.append("  r  allow, but read-only")
-            keys.append("  n  refuse   (Esc or q does the same)")
-            if linked:
-                keys.append("  1 2 3  tick or untick linked places by "
-                            "number (also 2-5)")
-            if pages:
-                keys.append(f"  m  show the next {page} linked places")
-            keys.append(f"  {DIM}Enter alone decides later{RESET}")
-            if note:
-                keys.append(f"  {COL_PENDING}{note}{RESET}")
-            gap = [] if tight else [""]
-            screen = [*gap, *head, *gap, *body, *gap, *warn,
-                      *(gap if warn else []), *keys, *gap]
-            if len(screen) + 1 <= height or (tight and page <= 3):
-                break
-            if page > 3:
-                page -= 1
-            else:
-                tight = True
-        start = min(start, max(0, len(linked) - 1))
-        print("\033[2J\033[H", end="")
-        print("\n".join(screen))
-        outcome, typed = prompt_line("  answer> ", "")
-        if outcome == "cancel":
-            return "q", set()
-        if outcome != "save":
-            return "", set()
-        typed = typed.strip().lower()
-        picked = numbers_in(typed, len(linked))
-        if picked is not None:
-            checked ^= picked
-            note = ""
-            continue
-        if typed and typed not in ("y", "a", "r", "n", "q", "m"):
-            note = f"\u201c{typed[:20]}\u201d is not one of the answers above"
-            continue
-        note = ""
-        answer = typed
-        if answer == "m" and pages:
-            start = start + page if start + page < len(linked) else 0
-            continue
-        if answer == "a" and not linked:
-            answer = "y"
-        if answer == "r" and not writes:
-            answer = "y"
-        return answer, checked
+        for where, write in done["granted"]))
 
 
 def cmd_sandbox(args) -> int:

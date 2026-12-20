@@ -402,6 +402,8 @@ BWRAP = Fence(
 
 
 FENCES = (OFF, DOCKER, PODMAN, BWRAP)
+# The order a fence is chosen in when nobody has chosen: see `suggested_fence`.
+PREFERRED = (PODMAN, DOCKER, BWRAP)
 
 # What is true of all of them, and so belongs under the list rather than in
 # any one row. Each is something people are caught by: an agent that can
@@ -648,11 +650,11 @@ def suggested_fence() -> str:
 
     Also what `default_fence` falls back on, so an unasked tab gets it too.
 
-    The first engine in the table that this machine can run, which on a
-    machine with both is docker - not because it is better but because it was
-    here first and a suggestion that moved when podman was installed would be
-    a surprise. `sticky-chat sandbox --set podman` is the answer to wanting
-    the other one, and it is remembered.
+    Podman before docker where a machine has both. Rootless podman has no
+    daemon running as root, so what gets out of a container is your account
+    and not the machine's; docker's daemon is root, and so is what gets out
+    of one of its containers. `sticky-chat sandbox --set docker` is the
+    answer to wanting the other one, and it is remembered.
 
     The container first, where there is a choice, because it fences more: a
     namespace shares the host's /usr, the host's kernel and the host's uid,
@@ -664,8 +666,8 @@ def suggested_fence() -> str:
     answer. The day a tab has been taken through it end to end,
     `tested=True` is what puts it in this list.
     """
-    for fence in FENCES:
-        if fence is not OFF and fence.tested and not unavailable(fence):
+    for fence in PREFERRED:
+        if fence.tested and not unavailable(fence):
             return fence.name
     return OFF.name
 
@@ -706,7 +708,7 @@ def engine_named(name: str = "") -> Fence | None:
     preferred = fence_named(default_fence())
     if preferred and preferred.cli:
         return preferred
-    for fence in FENCES:
+    for fence in PREFERRED:
         if fence.cli and not unavailable(fence):
             return fence
     return DOCKER
@@ -1629,7 +1631,12 @@ echo "scheduled checks - is stopped by that restart and has to be started again.
 
 BRIEF_START = "<!-- sticky-chat sandbox: start -->"
 BRIEF_END = "<!-- sticky-chat sandbox: end -->"
-BRIEF = f"""{BRIEF_START}
+
+
+def brief(command: str) -> str:
+    """The note that tells an agent it is fenced and how to ask, naming the
+    asking command the way this fence has it."""
+    return f"""{BRIEF_START}
 # You are in a sandbox
 
 sticky-chat started you inside a sandbox. Only this project and the folders
@@ -1640,25 +1647,87 @@ processes running outside are not visible.
 If the task needs a path that is not here, do not give up and do not ask the
 user to start you somewhere else. Run:
 
-    ~/bin/sticky-request /path/to/read /another --write /path/to/write --why the reason
+    {command} /path/to/read /another --write /path/to/write --why the reason
 
 Paths are read-only until `--write`. Ask for everything you expect to need in
 one command, because each answer restarts this tab. Then stop and tell the
-user what you asked for and why. They answer with C-g G. If they allow it,
-this tab restarts with the paths mounted at the same paths and the
-conversation resumes; everything you started in here (jobs, watchers,
-scheduled checks) is stopped by that restart, so ask before starting anything
-long-running, and start it again afterwards.
+user what you asked for and why. A review opens for them in this tab (C-g G
+reopens it). If they allow it, this tab restarts with the paths mounted at
+the same paths and the conversation resumes; everything you started in here
+(jobs, watchers, scheduled checks) is stopped by that restart, so ask before
+starting anything long-running, and start it again afterwards.
 {BRIEF_END}
 """
+
+
+# In a namespace the script is in the agent's home; in a container it is on
+# the PATH.
+BRIEF = brief("~/bin/sticky-request")
+
+# Where a container has the asking script and Claude Code's note: outside
+# the agent's home, mounted read-only from files only the host writes. The
+# second is the path Claude Code reads a machine-wide note from, before the
+# user's own and whether or not the user's exists.
+TOOL_SCRIPT = "/usr/local/bin/sticky-request"
+TOOL_BRIEF = "/etc/claude-code/CLAUDE.md"
 
 # Where each agent reads standing instructions from, under its own home.
 BRIEF_FILES = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md"}
 
 
+def tools_dir() -> str:
+    return os.path.join(sandbox_dir(), "tools")
+
+
+def tool_args(fence: Fence, agent_name: str) -> list[str]:
+    """What mounts the asking script and the note into a container, from
+    outside the agent's home.
+
+    The agent's home is a host directory the agent arranges, and everything
+    the host writes there has to be written without following a link the
+    agent left. These two files are not written there at all: they live in
+    `~/.sticky/sandbox/tools`, which no fence mounts writable, and arrive
+    read-only - so the agent cannot change what its own instructions say,
+    and the host has nothing to check.
+
+    Codex has no machine-wide place for a note, so its note is mounted over
+    the file in its home; `make_home` makes the directory for it.
+    """
+    if not fence.cli:
+        return []
+    tools = tools_dir()
+    try:
+        os.makedirs(tools, exist_ok=True)
+        for name, text, mode in (
+                ("sticky-request", REQUEST_SCRIPT, 0o755),
+                ("brief.md", brief("sticky-request"), 0o644)):
+            path = os.path.join(tools, name)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    same = fh.read() == text
+            except OSError:
+                same = False
+            if not same:
+                with open(path + ".new", "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.chmod(path + ".new", mode)
+                os.replace(path + ".new", path)
+    except OSError:
+        return []
+    ro = ":ro,z" if relabel() else ":ro"
+    args = ["-v", f"{tools}/sticky-request:{TOOL_SCRIPT}{ro}"]
+    if agent_name == "claude":
+        args += ["-v", f"{tools}/brief.md:{TOOL_BRIEF}{ro}"]
+    elif agent_name in BRIEF_FILES:
+        args += ["-v", f"{tools}/brief.md:{CONTAINER_HOME}/"
+                       f"{BRIEF_FILES[agent_name]}{ro}"]
+    return args
+
+
 def equip_home(home: str) -> None:
-    """Put the asking script, and the note that says it exists, in a fenced
-    agent's home.
+    """Put the asking script, and the note that says it exists, in the home
+    of an agent fenced by a namespace. A container gets both from outside
+    its home instead: see `tool_args`.
 
     Written by the host into a directory the agent arranges, so neither
     file is written through a link: see `stays_in`.
@@ -2121,8 +2190,8 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
         return inside
     # What the project has been granted, ahead of what this one command
     # line asked for, so an argument of yours still has the last word.
-    extra = [*gpu_args(fence), *grant_args(fence, granted_rows(project)),
-             *(extra or [])]
+    extra = [*gpu_args(fence), *tool_args(fence, agent.name),
+             *grant_args(fence, granted_rows(project)), *(extra or [])]
     if fence is BWRAP:
         return bwrap_command(inside, project, agent, extra)
     return container_command(inside, project, agent, fence, image,
@@ -2145,7 +2214,20 @@ def make_home(command: str) -> None:
             os.makedirs(home, exist_ok=True)
         except OSError:
             pass                        # the engine will say it better
-        equip_home(home)
+        if fenced_by(command) == BWRAP.name:
+            equip_home(home)
+            return
+        # A container's note for an agent that reads it from its home is
+        # mounted over a file there, and the engine would make the directory
+        # for it as root. Made here instead, and not through a link.
+        name = BRIEF_FILES.get(os.path.basename(home.rstrip("/")), "")
+        folder = os.path.join(home, os.path.dirname(name))
+        if name and not name.startswith(".claude/") \
+                and stays_in(home, folder):
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError:
+                pass
 
 
 def split_command(command: str) -> tuple[str, str]:

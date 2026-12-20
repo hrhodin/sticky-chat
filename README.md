@@ -764,7 +764,7 @@ behind. `--sandbox off|docker|podman|bwrap` says it without the prompt, and
 `sticky-chat sandbox --set podman` changes the default without opening a tab.
 
 **Fenced by default, where a fence can be had.** Until you have answered,
-a tab opens behind the first of docker, podman that this machine can run,
+a tab opens behind podman if this machine can run it, else docker,
 and on the host if it can run neither (it says so). `sticky-chat sandbox
 --set off` turns that off, and any other answer is remembered the same way.
 `bwrap` is never chosen for you; name it to use it.
@@ -971,41 +971,48 @@ command, because each answer restarts the tab:
 
 Nothing is granted by asking. The review opens by itself in the tab the
 agent asked from, once per request, and the request stays at the foot of the
-sidebar until it is answered (`C-g G` brings the review back). It shows:
+sidebar until it is answered. `C-g G` opens the same screen at any time: it
+is where a project's permissions are changed, asked or not.
 
-- every path asked for, one row per place - a link and what it leads to on
-  the same row (`/media/default/x  = symlink to /media/internal/nvme/x`),
-  the same directory asked for under two names once, with the stronger of
-  the two permissions, and nothing that another row already covers;
-- the other places that links inside them lead to, numbered, ten at a time
-  (`m` for the next ten). The whole tree is searched, with a running count;
-  Ctrl-C stops the search and the screen then says the list may be short;
-- what a yes costs: the tab restarts, and whatever the agent had running
-  in it stops.
+Every row has a number and a box:
 
-| answer | what it lets in |
+- **granted now** - what the project already holds, ticked. Untick one to
+  take it back.
+- **asked for** - one row per place, ticked. A link and what it leads to
+  are on the same row (`/media/default/x  = symlink to
+  /media/internal/nvme/x`); the same directory asked for under two names is
+  one row with the stronger permission; a path another row covers is not
+  listed. Untick what you do not want to give.
+- **reached by links inside those** - not ticked. The whole tree is
+  searched, with a running count; Ctrl-C stops the search and the screen
+  then says the list may be short.
+
+Ten rows at a time, fewer in a short pane; `m` shows the next.
+
+| answer | what it does |
 |---|---|
-| `y` | the paths asked for, and any linked places you ticked |
-| `a` | the paths and every linked place |
-| `r` | as `y`, read-only whatever was asked |
-| `1 4 7`, `2-5` | tick or untick linked places by number |
-| `n`, `q`, Esc | nothing; the request is dropped |
+| `1 4 7`, `2-5` | tick or untick rows by number |
+| `y` | apply what is ticked |
+| `a` | tick everything and apply |
+| `r` | apply, with what is new read-only |
+| `p` | add a path of your own to the list |
+| `n`, `q`, Esc | change nothing; a waiting request is dropped |
 | Enter | nothing yet; it stays waiting |
 
 An answer is typed and entered, and only an exact one counts: the review
 can open while you are typing to the agent, and a sentence that begins with
-`y` is told it is not an answer.
+`y` is told it is not an answer. A change restarts the tab, which stops
+whatever the agent had running in it; the screen says so.
 
 Afterwards the agent's input box is filled in, not sent, with what happened:
-which paths it now has and with what permission, which it does not, and
-that the restart stopped what it had running. It is yours to send or edit.
+what it now has and with what permission, what was taken back, what was not
+approved. It is yours to send or edit.
 
-With nothing asked, `C-g G` asks you for a path and shows the same review.
-`sticky-chat grant --approve y` is the answer without the prompt, and
-`sticky-chat grant PATH --links` is `a` from a shell. The note goes into the
-agent's own instructions file inside the fence (`~/.claude/CLAUDE.md`,
-`~/.codex/AGENTS.md`) as a marked block; whatever else is in the file is
-left alone.
+In a container the asking command and the note that tells the agent about
+it are not in the agent's home: they are mounted read-only from
+`~/.sticky/sandbox/tools` (`/usr/local/bin/sticky-request`, and
+`/etc/claude-code/CLAUDE.md` for Claude Code), so the agent cannot change
+them and the host writes nothing into a directory the agent arranges.
 
 **Links.** A granted path that is a link has two names, and both go in: the
 one you granted and the one it really is, each at its own path - a Python
