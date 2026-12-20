@@ -1398,12 +1398,18 @@ def store_notes(fence: Fence) -> list[str]:
         return []
     try:
         done = subprocess.run(
-            [fence.cli, "info", "--format", "{{.Store.GraphRoot}}"],
+            [fence.cli, "info", "--format",
+             "{{.Store.GraphRoot}}\t{{.Store.ConfigFile}}"],
             capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         return []
-    root = (done.stdout or "").strip().splitlines()[-1:] or [""]
-    root = root[0].strip()
+    last = ((done.stdout or "").strip().splitlines()[-1:] or [""])[0]
+    root, _, conf = last.partition("\t")
+    # The file podman itself says it reads, because it is not always under
+    # ~/.config: a site that sets XDG_CONFIG_HOME moves it, and a setting
+    # written to the usual place is then a setting nobody reads.
+    root, conf = root.strip(), (conf.strip()
+                                or "~/.config/containers/storage.conf")
     if done.returncode or not root.startswith("/"):
         return []
     notes = []
@@ -1415,7 +1421,7 @@ def store_notes(fence: Fence) -> list[str]:
         # the directory it leaves cannot be read back.
         notes.append(f"its images are kept on a network filesystem ({kind}, "
                      f"{root}), where building one fails: point graphroot "
-                     f"in ~/.config/containers/storage.conf at a local disk")
+                     f"in {conf} at a local disk")
     try:
         probe = root
         while probe != "/" and not os.path.exists(probe):

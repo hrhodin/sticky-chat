@@ -808,10 +808,15 @@ setting, a store on a local disk:
 
 ```sh
 podman system reset -f                    # empties the store in your home
-mkdir -p ~/.config/containers
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/containers"
+mkdir -p "$conf"
 printf '[storage]\ndriver = "overlay"\ngraphroot = "/var/tmp/%s-containers"\n' \
-  "$USER" > ~/.config/containers/storage.conf
+  "$USER" > "$conf/storage.conf"
 ```
+
+`$XDG_CONFIG_HOME` and not `~/.config`, because a managed machine may have
+moved it, and a setting in the usual place is then one podman never reads;
+`sticky-chat sandbox` names the file podman actually uses.
 
 A failed build leaves the base image it pulled in that engine's store and
 nothing else; `podman image prune` or `docker image prune` clears what it got
