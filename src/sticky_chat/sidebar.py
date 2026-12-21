@@ -11,8 +11,8 @@ import sys
 import time
 
 from .agents import CLAUDE, Agent, discover_session, limit_notice
-from .sandbox import requests_for
 from .placement import VIEW_FORMAT, pane_view, parse_view, resolve
+from .sandbox import requests_for
 from .store import (
     agent_of,
     conversations_open,

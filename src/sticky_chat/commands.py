@@ -5,7 +5,6 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-import argparse
 import os
 import re
 import shlex
@@ -59,6 +58,8 @@ from .sandbox import (
     FENCES,
     OFF,
     agent_home,
+    apply_net,
+    asked_for,
     build_image,
     carry_history,
     default_fence,
@@ -67,39 +68,34 @@ from .sandbox import (
     ensure_image,
     fence_choices,
     fence_named,
-    asked_for,
     fenced_by,
-    gpu_args,
-    gpu_devices,
     gpu_note,
     grant,
     granted,
     home_of,
     image_built,
-    linked_places,
     inner_command,
+    linked_places,
     make_home,
+    move_store,
+    net_items,
+    net_of,
+    net_on,
     one_uid,
     refence,
     rejoin,
     remember,
-    revoke,
-    store_notes,
-    net_items,
-    apply_net,
-    net_of,
-    net_on,
-    net_setting,
-    stop_gates,
-    set_net,
-    store_on_network,
-    store_target,
-    move_store,
     remembered,
     requests_for,
+    revoke,
     runs_in_image,
+    set_net,
     settle,
     split_command,
+    stop_gates,
+    store_notes,
+    store_on_network,
+    store_target,
     suggested_fence,
     try_out,
     unavailable,
@@ -3196,7 +3192,7 @@ def grant_plan(items: list[tuple[str, bool]], links: bool = True,
                       not os.path.exists(where)))
     # The strongest answer asked of each real directory, under any name.
     mode: dict[str, bool] = {}
-    for where, real, write, missing in asked:
+    for _, real, write, missing in asked:
         if not missing:
             mode[real] = mode.get(real, False) or write
     rows, named = [], set()
@@ -3230,7 +3226,7 @@ def grant_plan(items: list[tuple[str, bool]], links: bool = True,
         other is not row and not other["missing"]
         and other["write"] >= row["write"]
         and inside(row["path"], reach(other))
-        and not (row["path"] == other["path"])
+        and row["path"] != other["path"]
         for other in rows)]
     places, stopped = {}, False
     if links:

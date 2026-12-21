@@ -1003,7 +1003,7 @@ def ssh_command(host: str, repo: str, service: str,
         env["GIT_PROTOCOL"] = protocol
         argv += ["-o", "SendEnv=GIT_PROTOCOL"]
     path = (repo + ".git").replace("'", "'\\''")
-    return argv + ["--", f"git@{host}", f"{service} '{path}'"], env
+    return [*argv, "--", f"git@{host}", f"{service} '{path}'"], env
 
 
 class _Ssh:
@@ -1028,6 +1028,11 @@ class _Ssh:
         if self.buffer:
             data, self.buffer = self.buffer, b""
             return data
+        return self.more(gone)
+
+    def more(self, gone: Callable | None = None) -> bytes:
+        """The same, from the process itself and never from what has been
+        read already: for whoever holds half a packet and needs the rest."""
         out = self.process.stdout
         until = time.monotonic() + RELAY_TIMEOUT
         try:
@@ -1053,7 +1058,9 @@ class _Ssh:
                     raise EOFError from None
                 return
             if got is None:
-                data = self.read()
+                # From the pipe, not from `read`: that would hand back the
+                # half packet held here and wait for nothing, for ever.
+                data = self.more()
                 if not data:
                     if not said:
                         raise EOFError

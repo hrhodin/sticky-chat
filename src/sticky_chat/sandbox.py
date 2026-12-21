@@ -97,10 +97,10 @@ engine the tab will actually use.
 from __future__ import annotations
 
 import glob
-import json
 import hashlib
-import pwd
+import json
 import os
+import pwd
 import shlex
 import shutil
 import signal
@@ -1651,7 +1651,7 @@ echo "(C-g G reopens it). Allowing a path restarts this tab: the conversation"
 echo "resumes, but everything you started in here - jobs, watchers, scheduled"
 echo "checks - is stopped and has to be started again. Allowing a host or a"
 echo "repository takes effect at once, with no restart."
-""" % REQUESTS
+""" % REQUESTS  # noqa: UP031 - a shell script, full of braces
 
 BRIEF_START = "<!-- sticky-chat sandbox: start -->"
 BRIEF_END = "<!-- sticky-chat sandbox: end -->"
@@ -2246,7 +2246,7 @@ def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
     have = {(item["kind"], item["label"]): item["write"] for item in items}
 
     def fresh(kind, target, write):
-        return have.get((kind, target), None) is None or (
+        return have.get((kind, target)) is None or (
             write and not have[(kind, target)])
 
     for kind, target, write in asked:
@@ -2344,7 +2344,7 @@ def gpu_libraries() -> list[tuple[str, str]]:
         for name in names:
             # A soname: `.so.` and one number. The fully versioned files
             # are what these point at, not something to mount twice.
-            stem, dot, number = name.rpartition(".so.")
+            _, dot, number = name.rpartition(".so.")
             if not (dot and number.isdigit()
                     and name.startswith(GPU_LIB_NAMES)):
                 continue
@@ -2779,7 +2779,7 @@ def store_notes(fence: Fence) -> list[str]:
     """
     if not fence.keep_id or sys.platform != "linux":
         return []
-    root, conf = store_place(fence)
+    root, _ = store_place(fence)
     if not root:
         return []
     notes = []

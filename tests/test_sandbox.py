@@ -2338,7 +2338,7 @@ class TestAGrantFollowsALink:
         ticks = iter(range(0, 10 ** 6, 10))
         box.time.monotonic = lambda: next(ticks)
         try:
-            places, stopped = box.linked_places(f"{base}/granted", stop)
+            _, stopped = box.linked_places(f"{base}/granted", stop)
         finally:
             box.time.monotonic = real
         assert stopped is True

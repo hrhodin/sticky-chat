@@ -1982,3 +1982,23 @@ def test_a_host_with_only_an_ssh_key_clones_fetches_and_pushes(
     assert forge.seen and {r["method"] for r in forge.seen} == {"GET"}
     assert all(r["body"] == b"" for r in forge.seen)
     assert wait_for(lambda: not gate._running)
+
+
+def test_a_packet_that_arrives_in_two_pieces_is_waited_for():
+    """A pipe gives what it has, and that can be half a packet. The half is
+    kept and the rest read from the pipe: asking the half for more is a
+    loop that never ends, which is what a clone on Linux did."""
+    script = ("import sys, time; w = sys.stdout.buffer; "
+              "w.write(b'000eversi'); w.flush(); time.sleep(0.5); "
+              "w.write(b'on 2\\n0000'); w.flush(); time.sleep(5)")
+    session = ng._Ssh([sys.executable, "-c", script], dict(os.environ))
+    got: list = []
+    reader = threading.Thread(
+        target=lambda: got.extend(session.advertisement()), daemon=True)
+    try:
+        reader.start()
+        reader.join(timeout=10)
+        assert not reader.is_alive(), "it is still asking itself for more"
+        assert got == [b"000eversion 2\n", b"0000"]
+    finally:
+        session.close()
