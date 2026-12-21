@@ -60,6 +60,7 @@ select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"]
 ignore = [
     "E501",     # line length is checked by the formatter, not the linter
     "SIM105",   # contextlib.suppress reads worse than try/except here
+    "RUF071",   # commonprefix by character is what Tab completion wants
 ]
 
 [tool.ruff.lint.per-file-ignores]
