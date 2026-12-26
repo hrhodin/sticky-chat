@@ -2158,12 +2158,17 @@ def ask_agent(here: str) -> str:
         offered.insert(0, here)
 
     def complete_agent(word: str) -> tuple[str, list[str]]:
-        fits = [name for name in offered if name.startswith(word.lower())]
+        stem = "".join(word.split("(", 1)[0].split()).lower()
+        fits = [name for name in offered if name.startswith(stem)]
         if not fits:
             return word, []
         return os.path.commonprefix(fits), fits
 
-    listed = " \u00b7 ".join(offered)
+    # Whose each one is, in brackets: said, never to be typed.
+    listed = " \u00b7 ".join(
+        f"{name} ({AGENTS[name].maker})"
+        if name in AGENTS and AGENTS[name].maker else name
+        for name in offered)
     print(f"\n{DIM}{listed}{RESET}")
     want = here
     while True:

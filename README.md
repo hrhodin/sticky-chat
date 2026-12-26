@@ -141,6 +141,10 @@ agent>   claude
 sandbox> off
 ```
 
+Above the agent line is the list of what is installed, each with whose it
+is: `claude (Anthropic) · gemini (Google) · codex (OpenAI) · shell`. Type
+the name alone; the brackets and any spaces are ignored if you type them.
+
 The path is printed rather than asked, because you just typed it. Then one
 tmux window opens: the chat pane on the left, the notes sidebar on the
 right, 34 columns wide. Drag over something the agent printed, type a note,

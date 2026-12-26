@@ -809,6 +809,15 @@ class TestAgentProfiles:
         assert sticky.known_name("agy") == "agy"
         assert sticky.known_name("nothing-like-that") == ""
 
+    def test_whose_it_is_can_be_typed_along_and_does_not_count(self, sticky):
+        """The list says `codex (OpenAI)`, and somebody will type that."""
+        assert sticky.known_name("codex (OpenAI)") == "codex"
+        assert sticky.known_name("  Claude(Anthropic) ") == "claude"
+        assert sticky.known_name(" gem ini ") == "gemini"
+        assert sticky.known_name("(OpenAI)") == ""
+        assert sticky.AGENTS["agy"].maker == "Google"
+        assert sticky.AGENTS["shell"].maker == ""
+
     def test_antigravity_marks_its_turns_the_way_it_does(self, sticky):
         """`\u25cf` for a tool and `\u25b8` for a thought, seen on 1.1.27."""
         glyphs = sticky.ANTIGRAVITY.glyph_landmark

@@ -102,6 +102,7 @@ class Agent:
     short: str                  # how it is named in a sentence
     command: str                # the program to run; empty means you say
     aliases: tuple[str, ...] = ()  # other names the same agent answers to
+    maker: str = ""             # whose it is, shown beside the name
     mark: str = "\u2022"          # one character, for the tab list
     tested: bool = True         # whether anybody has run sticky-chat on it
     caveat: str = ""            # what exactly is unproven, when some of it is
@@ -239,6 +240,7 @@ class Agent:
 
 CLAUDE = Agent(
     name="claude",
+    maker="Anthropic",
     label="Claude Code",
     short="Claude",
     command="claude",
@@ -325,6 +327,7 @@ SHELL = Agent(
 # `--resume <uuid>` brought the exchange back on screen.
 GEMINI = Agent(
     name="gemini",
+    maker="Google",
     label="Gemini CLI",
     short="Gemini",
     command="gemini",
@@ -373,6 +376,7 @@ GEMINI = Agent(
 # back on `resume --last`.
 CODEX = Agent(
     name="codex",
+    maker="OpenAI",
     label="Codex CLI",
     short="Codex",
     command="codex",
@@ -423,6 +427,7 @@ CODEX = Agent(
 # says it can, so a flag may yet appear.
 ANTIGRAVITY = Agent(
     name="agy",
+    maker="Google",
     label="Antigravity CLI",
     short="Antigravity",
     command="agy",
@@ -459,7 +464,9 @@ def known_name(name: str) -> str:
     product name is kept as an alias rather than dropped: somebody who
     installed Antigravity will type Antigravity.
     """
-    word = (name or "").strip().lower()
+    # Only the name counts: `codex (OpenAI)`, typed as the list shows it,
+    # and ` Codex ` are both codex.
+    word = "".join((name or "").split("(", 1)[0].split()).lower()
     if word in AGENTS:
         return word
     for agent in AGENTS.values():
