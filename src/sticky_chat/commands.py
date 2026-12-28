@@ -676,6 +676,14 @@ def cmd_commit(args) -> int:
             # Reading back is over the moment you send: leave copy mode, or
             # the block would land in a prompt you cannot see.
             tm.ok("send-keys", "-X", "-t", target, "cancel")
+            # You end up at the prompt it went to, which is where the
+            # answer is going to appear - another tab included. First, not
+            # last: seeing the Enter through can take a couple of seconds
+            # when the agent is busy, and for that long the keyboard was
+            # still the sidebar's - an Enter pressed to help did nothing,
+            # and only a letter or a space, which the sidebar passes on,
+            # got across.
+            tm.ok("select-pane", "-t", target)
             tm.run("load-buffer", "-b", "sticky", tmp)
             tm.run("paste-buffer", "-p", "-b", "sticky", "-t", target)
             expand_paste(tm, target, agent_of(tm, target))
@@ -683,9 +691,6 @@ def cmd_commit(args) -> int:
             if args.send:
                 time.sleep(0.15)      # let Claude take the bracketed paste in
                 press_enter(tm, target, text)
-            # Either way you end up at the prompt it went to, which is
-            # where the answer is going to appear - another tab included.
-            tm.ok("select-pane", "-t", target)
         finally:
             os.unlink(tmp)
 
