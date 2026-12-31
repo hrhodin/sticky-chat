@@ -323,6 +323,7 @@ bind o run-shell -b '@BIN@ reopen --ask --socket "#{socket_path}" --client "#{cl
 # because Ctrl-C does not always arrive: the terminal sends it to one
 # process group and a runaway three levels down sits in another, which is
 # exactly what happened to the run that prompted this.
+bind j run-shell -b '@BIN@ jobs --ask --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 bind k confirm-before -p "stop what tab #I is running? (y/n)" 'run-shell -b "@BIN@ kill --yes --socket \"#{socket_path}\" --pane \"#{pane_id}\" --client \"#{client_name}\""'
 # a for again: the tab says `continue` when the agent stops of its own
 # accord, five more times, and pressing it again stacks. A for as long as it
@@ -339,8 +340,8 @@ bind A run-shell -b '@BIN@ auto --forever --socket "#{socket_path}" --pane "#{pa
 # the sidebar and the notes stay exactly where they are while the pane is
 # respawned under them. The conversation is carried across first, and the tab
 # refuses to move rather than arrive without it.
-bind B run-shell -b '@BIN@ refence --sandbox default --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
-bind b run-shell -b '@BIN@ refence --sandbox off --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
+bind B run-shell -b '@BIN@ refence --check --sandbox default --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
+bind b run-shell -b '@BIN@ refence --check --sandbox off --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 # G for grant: a fenced agent that needs one more folder - the dataset on
 # the shared drive, the checkout next door - gets it without the tab closing.
 # If the agent has asked for one (`~/bin/sticky-request` inside the fence,

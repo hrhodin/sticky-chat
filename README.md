@@ -244,6 +244,22 @@ the sidebar either way.
 `set -g @sticky_marks off` in `~/.sticky/user.conf` turns the lighting off
 entirely.
 
+### Seeing what a tab is running
+
+`C-g j` lists the jobs of the tab you are in, with how long each has run
+and what a restart of the tab would do to it; `sticky-chat jobs` prints the
+same list. For a tab in a container it looks inside the container, where
+everything stops with a restart. For a tab on the host it lists what the
+tab started: `stops` for what is on the tab's terminal, `likely stops` for
+what the agent started off it, which ends with the agent unless it writes
+to a file and ignores the hangup.
+
+Everything that restarts a tab asks first when that list is not empty:
+`C-g B` and `C-g b` show it and want a `y`, and the permissions screen
+says how many jobs a change to paths would stop. A container started
+before this existed cannot be told from another one of the same project;
+restart that tab once.
+
 ### Stopping what a tab is running
 
 `C-g k` stops everything the tab started and nothing the tab is: the test
@@ -410,6 +426,7 @@ tmux keeps whatever prefix you configured.
 | `C-g B` `C-g b` | box this tab in a container, or take it back out |
 | `C-g G` | review what this tab's fenced agent has asked for and answer it, or let it read one more folder: restarts the tab behind the same fence |
 | `C-g a` `C-g A` | carry on for five more turns (stacks), or until told otherwise |
+| `C-g j` | list what the tab is running, and what a restart would stop |
 | `C-g k` | stop what the tab is running — not the tab |
 | `C-c`, `y`, `M-c` in copy mode | copy the selection to the clipboard; ⌘C sends `M-c` with one line of terminal config |
 | `C-g 1`-`C-g 9` in the sidebar | send the pending notes to that tab instead of this one |

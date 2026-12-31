@@ -19,6 +19,7 @@ from .commands import (
     cmd_fit,
     cmd_fork,
     cmd_grant,
+    cmd_jobs,
     cmd_kill,
     cmd_list,
     cmd_log,
@@ -302,6 +303,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_kill)
 
     p = common(sub.add_parser(
+        "jobs", help="list what the tab is running, and what a restart "
+                     "would stop"))
+    p.add_argument("--ask", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--client")
+    p.set_defaults(func=cmd_jobs)
+
+    p = common(sub.add_parser(
         "auto", help="say `continue` when the agent stops on its own"))
     p.add_argument("--add", type=int, nargs="?", const=AUTO_STEP,
                    metavar="N", help=f"this many more times (default "
@@ -337,6 +346,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="move it even if the conversation cannot be carried "
                         "over, which starts a fresh one")
     p.add_argument("--say", help=argparse.SUPPRESS)
+    p.add_argument("--check", action="store_true",
+                   help="ask first if the tab is running jobs the restart "
+                        "would stop")
+    p.add_argument("--confirm", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--again", action="store_true",
                    help="restart it behind the fence it is already in, to "
                         "pick up what the project has been granted since")

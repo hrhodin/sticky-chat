@@ -985,7 +985,9 @@ def container_command(command: str, project: str, agent: Agent,
                      f"keep-id:uid={os.getuid()},gid={os.getgid()}"]
     # By name, with no value: the engine takes these from the pane's own
     # environment, which is where tmux put them when the tab was opened.
-    for name in ("TERM", "COLORTERM", "LANG", "LC_ALL",
+    # `TMUX_PANE` with them: it is how a container is found again from
+    # the tab it runs in, which is what `C-g j` lists the jobs of.
+    for name in ("TERM", "COLORTERM", "LANG", "LC_ALL", "TMUX_PANE",
                  *(name for name, _ in agent.env)):
         args += ["-e", name]
     # An API key or a token if you work that way. Not mounted, not copied:
@@ -2959,6 +2961,64 @@ def inner_command(command: str) -> str:
 
 def rejoin(fence: str, command: str) -> str:
     return f"{fence} {command}" if fence else command
+
+
+# What a container runs that is not a job: its init, and sticky's own way
+# in and out of it.
+BOX_PLUMBING = ("docker-init", "catatonit", "tini", "sticky-enter",
+                "sticky-netfwd")
+
+
+def box_of(cli: str, pane: str, project: str = "") -> str:
+    """The id of the container a tab runs in, or "".
+
+    By the pane's id, which the container was given as `TMUX_PANE`. A tab
+    opened before that was passed has none, and is found only if it is the
+    one container with this project mounted - two would be a guess."""
+    def ask(*words):
+        try:
+            done = subprocess.run([cli, *words], capture_output=True,
+                                  text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return done.stdout if done.returncode == 0 else ""
+
+    ids = ask("ps", "-q", "--no-trunc", "--filter",
+              "label=sticky-chat=agent").split()
+    mounted = []
+    for box in ids:
+        told = ask("inspect", "--format",
+                   "{{range .Config.Env}}{{println .}}{{end}}"
+                   "{{range .Mounts}}{{println \"mount\" .Source}}{{end}}",
+                   box).splitlines()
+        if pane and f"TMUX_PANE={pane}" in told:
+            return box
+        if project and f"mount {os.path.abspath(project)}" in told \
+                and not any(t.startswith("TMUX_PANE=") for t in told):
+            mounted.append(box)
+    return mounted[0] if len(mounted) == 1 else ""
+
+
+def box_jobs(cli: str, box: str) -> list[tuple[str, str, str]]:
+    """What runs in a container, as (pid, how long, command), without its
+    plumbing. The two engines ask `ps` differently and answer alike."""
+    words = (["top", box, "pid", "etime", "args"] if cli == "podman"
+             else ["top", box, "-eo", "pid,etime,args"])
+    try:
+        done = subprocess.run([cli, *words], capture_output=True, text=True,
+                              timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    jobs = []
+    for line in done.stdout.splitlines()[1:]:
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        if any(word in parts[2] for word in BOX_PLUMBING) \
+                or parts[2].startswith("ps "):
+            continue
+        jobs.append((parts[0], parts[1], parts[2]))
+    return jobs
 
 
 def fenced_by(command: str) -> str:

@@ -85,6 +85,7 @@ from .commands import (
     cmd_fit,
     cmd_fork,
     cmd_grant,
+    cmd_jobs,
     cmd_kill,
     cmd_list,
     cmd_marks,

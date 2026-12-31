@@ -406,6 +406,7 @@ def help_sections(agent: Agent = CLAUDE) -> list[tuple[str, list[str]]]:
             "C-g , or double-click it renames",
             "C-g F forks chat and notes",
             "C-g B box · C-g b unbox",
+            "C-g j lists what it is running",
             "C-g k stops what it is running",
             f"C-g a {AUTO_STEP} more turns · C-g A",
             f"  for all of them, until {agent.short}",

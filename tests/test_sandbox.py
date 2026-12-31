@@ -1493,7 +1493,8 @@ class TestTakingTheNamespaceOffAgain:
         """The generalisation that let a second fence in went through
         `split_command`, `home_of` and `refence`, which are the three things
         the first fence is made of. So the first fence's line is pinned
-        whole: not a word moved, not a word added."""
+        whole: not a word moved, and one added since on purpose - the
+        pane's id, which is how `C-g j` finds the container again."""
         monkeypatch.setattr(box, "relabel", lambda: "")
         for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
                      "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
@@ -1506,7 +1507,7 @@ class TestTakingTheNamespaceOffAgain:
             f"-v {box.agent_home('claude')}:/home/agent "
             "-e HOME=/home/agent "
             f"--user {os.getuid()}:{os.getgid()} "
-            "-e TERM -e COLORTERM -e LANG -e LC_ALL "
+            "-e TERM -e COLORTERM -e LANG -e LC_ALL -e TMUX_PANE "
             "-e CLAUDE_CODE_TMUX_SESSION -e CLAUDE_CODE_TMUX_PREFIX "
             "-e STICKY_SANDBOX=docker sticky-agent:latest claude -c")
 
@@ -3270,3 +3271,65 @@ class TestTheGpuUnderWindows:
         assert "EXPERIMENTAL" in note and "--gpus all" in note
         assert "EXPERIMENTAL" in box.gpu_note(box.BWRAP)
         assert box.gpu_note(box.OFF) == ""
+
+
+class TestTheJobsOfATab:
+    """`C-g j`, and the question a restart asks first."""
+
+    def engine(self, tmp_path, monkeypatch):
+        """A stand-in engine: two containers, one of them this pane's."""
+        script = tmp_path / "bin" / "docker"
+        script.parent.mkdir()
+        script.write_text(
+            "#!/bin/sh\n"
+            'case "$1 $2" in\n'
+            '  "ps -q") echo aaa; echo bbb;;\n'
+            '  "inspect --format") case "$4" in\n'
+            '      aaa) echo TERM=x; echo TMUX_PANE=%7; '
+            'echo "mount /proj";;\n'
+            '      bbb) echo TMUX_PANE=%9; echo "mount /proj";;\n'
+            "    esac;;\n"
+            '  "top bbb") echo "PID ELAPSED COMMAND"; '
+            'echo "1 01:00:00 /sbin/docker-init -- sticky-enter claude"; '
+            'echo "7 01:00:00 claude --resume x"; '
+            'echo "40 00:59:10 python train.py --epochs 90"; '
+            'echo "41 00:00:00 ps -eo pid,etime,args";;\n'
+            "esac\n")
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{script.parent}:{os.environ['PATH']}")
+
+    def test_a_container_is_found_by_the_pane_it_was_given(
+            self, box, tmp_path, monkeypatch):
+        self.engine(tmp_path, monkeypatch)
+        assert box.box_of("docker", "%9") == "bbb"
+        assert box.box_of("docker", "%7") == "aaa"
+        assert box.box_of("docker", "%1") == ""
+        # Two with the project and no pane of their own would be a guess.
+        assert box.box_of("docker", "%1", "/proj") == ""
+
+    def test_what_runs_in_it_is_listed_without_the_plumbing(
+            self, box, tmp_path, monkeypatch):
+        self.engine(tmp_path, monkeypatch)
+        assert box.box_jobs("docker", "bbb") == [
+            ("7", "01:00:00", "claude --resume x"),
+            ("40", "00:59:10", "python train.py --epochs 90")]
+
+    def test_the_pane_goes_in_with_the_container(self, sticky, box, tmp_path):
+        line = box.refence("claude", box.DOCKER, str(tmp_path), sticky.CLAUDE)
+        assert " -e TMUX_PANE " in line
+
+    def test_only_what_would_be_lost_is_asked_about(self, sticky):
+        jobs = [{"pid": "7", "age": "", "command": "claude --resume x",
+                 "fate": "the agent"},
+                {"pid": "8", "age": "", "command": "caffeinate -i -t 300",
+                 "fate": "stops"},
+                {"pid": "40", "age": "", "command": "python train.py",
+                 "fate": "stops"}]
+        assert [j["pid"] for j in sticky.commands.at_stake(jobs)] == ["40"]
+
+    def test_the_keys_ask_first(self):
+        from sticky_chat import config
+        with open(config.__file__, encoding="utf-8") as fh:
+            text = fh.read()
+        assert text.count("refence --check --sandbox") == 2
+        assert "bind j run-shell -b '@BIN@ jobs --ask" in text

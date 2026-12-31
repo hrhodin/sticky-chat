@@ -60,6 +60,8 @@ from .sandbox import (
     agent_home,
     apply_net,
     asked_for,
+    box_jobs,
+    box_of,
     build_image,
     carry_history,
     default_fence,
@@ -2774,6 +2776,33 @@ def cmd_refence(args) -> int:
     if not pane or not tm.pane_exists(pane):
         tell(tm, args.client, "no tab here to move")
         return 1
+    if getattr(args, "check", False) or getattr(args, "confirm", False):
+        # The keys ask first when the restart would end something: the
+        # list, in the pane every prompt uses, and a yes typed out.
+        jobs, where = tab_jobs(tm, pane)
+        losing = at_stake(jobs)
+        if losing:
+            go = [self_path(), "refence", "--sandbox", args.sandbox,
+                  "--socket", tm.socket, "--pane", pane]
+            if args.client:
+                go += ["--client", args.client]
+            if getattr(args, "anyway", False):
+                go.append("--anyway")
+            if getattr(args, "again", False):
+                go.append("--again")
+            if getattr(args, "check", False):
+                try:
+                    open_prompt(tm, [*go, "--confirm"], pane, "60%")
+                except RuntimeError as exc:
+                    tell(tm, args.client, f"could not ask: {exc}")
+                return 0
+            print_jobs(losing, where, "This restarts the tab, which stops")
+            outcome, typed = prompt_line(
+                "\n  restart the tab and stop them? y/N> ", "")
+            if outcome != "save" or typed.strip().lower() != "y":
+                return 0
+            tm.ok("run-shell", "-b", " ".join(shell_quote(w) for w in go))
+            return 0
     asked = (getattr(args, "sandbox", "") or "").strip().lower()
     if asked == "default":
         # What `C-g B` says, because the key cannot know which engine this
@@ -3101,6 +3130,123 @@ def cmd_kill(args) -> int:
                  f"{' '.join(str(pid) for pid in left)}")
     if not getattr(args, "quiet", False):
         tell(tm, args.client, said)
+    return 0
+
+
+def tab_jobs(tm: Tmux, pane: str) -> tuple[list[dict], str]:
+    """What a tab is running, and a line about where it was looked for.
+
+    Each job is `pid`, `age`, `command` and `fate`: what a restart of the
+    tab does to it. In a container everything goes, because the container
+    does. On the host a job that has left the tab's terminal is one the
+    restart may not reach, and is said so - "may", because a pipe back to
+    the agent ends it just the same and cannot be seen from here.
+    """
+    agent = agent_of(tm, pane)
+    command = launched_as(tm, pane, agent)
+    fence = fence_named(fenced_by(command)) if command else None
+    if fence and fence.name in ("docker", "podman"):
+        project = tm.option(pane, "@sticky_project") or ""
+        box = box_of(fence.cli, pane, project)
+        if not box:
+            return [], (f"this tab's {fence.name} container could not be "
+                        f"told from the others; a tab restarted with "
+                        f"C-g b and C-g B can be")
+        me = agent.command.split()[0] if agent.command else ""
+        jobs = [{"pid": pid, "age": age, "command": line,
+                 "fate": "the agent" if me and me in line.split()[0:2]
+                 else "stops"}
+                for pid, age, line in box_jobs(fence.cli, box)]
+        return jobs, (f"inside the {fence.name} container: a restart "
+                      f"replaces it, and everything in it stops")
+    try:
+        top = int(tm.fmt(pane, "#{pane_pid}") or 0)
+    except (RuntimeError, ValueError):
+        top = 0
+    if top <= 1:
+        return [], "cannot tell what that tab is running"
+    tty = (tm.fmt(pane, "#{pane_tty}") or "").replace("/dev/", "")
+    skip = ours(os.getpid())
+    tree = [(pid, line) for pid, line in running_under(top, "/dev/" + tty)
+            if pid not in skip]
+    known: dict[int, tuple[str, str]] = {}
+    if tree:
+        try:
+            done = subprocess.run(
+                ["ps", "-o", "pid=,etime=,tty=", "-p",
+                 ",".join(str(pid) for pid, _ in tree)],
+                capture_output=True, text=True, timeout=20)
+            for row in done.stdout.splitlines():
+                parts = row.split()
+                if len(parts) >= 3 and parts[0].isdigit():
+                    known[int(parts[0])] = (parts[1], parts[2])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    jobs = []
+    for pid, line in reversed(tree):
+        age, where = known.get(pid, ("", tty))
+        # Behind bwrap everything dies with its parent, detached or not.
+        away = (fence is None or fence.name == OFF.name) and where != tty
+        jobs.append({"pid": str(pid), "age": age, "command": line,
+                     "fate": "likely stops" if away else "stops"})
+    return jobs, ("on this machine, under the tab: a restart stops what is "
+                  "on the tab's terminal")
+
+
+# What an agent keeps beside itself that nobody would call a job.
+AGENT_HELPERS = ("caffeinate",)
+
+
+def at_stake(jobs: list[dict]) -> list[dict]:
+    """The jobs a restart would cost you: not the agent, not its helpers."""
+    return [job for job in jobs if job["fate"] != "the agent"
+            and os.path.basename((job["command"].split() or [""])[0])
+            not in AGENT_HELPERS]
+
+
+def print_jobs(jobs: list[dict], where: str,
+               title: str = "Jobs in this tab") -> None:
+    wide = max(40, terminal_width() - 4)
+    print(f"\n  {BOLD}{title}{RESET}  {DIM}({len(jobs)}){RESET}")
+    for line in wrap(where, wide, 2):
+        print(f"  {DIM}{line}{RESET}")
+    print()
+    if not jobs:
+        print("  nothing is running")
+    ages = max([len(job["age"]) for job in jobs] or [0])
+    fates = max([len(job["fate"]) for job in jobs] or [0])
+    for job in jobs:
+        room = max(20, wide - 12 - ages - fates)
+        print(f"  {job['pid']:>7}  {job['age']:>{ages}}  "
+              f"{job['fate']:<{fates}}  {truncate(job['command'], room)}")
+
+
+def cmd_jobs(args) -> int:
+    """`C-g j`: what the tab is running, and what a restart would do to it.
+
+    Asked before boxing, unboxing or granting a path, all of which restart
+    the tab: the list says which of an afternoon's jobs that would end.
+    Nothing is stopped from here; `C-g k` is the key for that.
+    """
+    tm = Tmux(args.socket)
+    pane = claude_pane(tm, args.pane) or args.pane
+    if not pane or not tm.pane_exists(pane):
+        tell(tm, getattr(args, "client", None), "no tab here to look in")
+        return 1
+    if getattr(args, "ask", False):
+        show = [self_path(), "jobs", "--wait", "--socket", tm.socket,
+                "--pane", pane]
+        try:
+            open_prompt(tm, show, pane, "60%")
+        except RuntimeError as exc:
+            tell(tm, getattr(args, "client", None),
+                 f"could not open the list: {exc}")
+        return 0
+    jobs, where = tab_jobs(tm, pane)
+    print_jobs(jobs, where)
+    if getattr(args, "wait", False):
+        prompt_line(f"\n  {DIM}Enter or Esc closes; C-g k stops what a tab "
+                    f"is running{RESET} ", "")
     return 0
 
 
@@ -3715,6 +3861,14 @@ def cmd_grant(args) -> int:
                 items = typed_path()
                 if not items:
                     return 0
+            # How many jobs that is, counted now: "running jobs" is easy
+            # to read past, and "3 jobs" is an afternoon's training run.
+            running = ""
+            if fenced and tm and pane:
+                count = len(at_stake(tab_jobs(tm, pane)[0]))
+                if count:
+                    running = (f" {count} job{'s are' if count > 1 else ' is'}"
+                               f" running in it now (C-g j lists them).")
             answer, checked = checklist(
                 f"{who} asks for access" if waiting
                 else f"Permissions of {os.path.basename(project) or project}",
@@ -3722,10 +3876,11 @@ def cmd_grant(args) -> int:
                 "Applying a change to paths restarts this tab. The "
                 "conversation resumes, but everything the agent started in "
                 "it is stopped: running jobs, watchers, scheduled checks."
+                + running
                 + (" Network rows take effect at once." if gate else "")
                 if fenced else "",
                 "A change to paths restarts this tab and stops what the "
-                "agent started in it." if fenced else "",
+                "agent started in it." + running if fenced else "",
                 asked=bool(waiting), add=typed_path,
                 stopped=plan["stopped"])
         if answer == "":
