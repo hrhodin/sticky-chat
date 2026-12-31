@@ -3286,3 +3286,13 @@ class TestCopyingOverSsh:
         `external`, tmux's default, would drop it."""
         assert "set -s set-clipboard on" in sticky.CONFIG_TEMPLATE
         assert "tmux*:clipboard" in sticky.CONFIG_TEMPLATE
+
+
+def test_the_suite_never_writes_where_you_keep_your_state(sticky):
+    """It did: the config was written into the real state directory, with a
+    test's stand-in for the program in every binding, and the next reload
+    of a live session would have bound every key to nothing."""
+    real = os.path.realpath(os.path.expanduser("~/.sticky"))
+    for module in (sticky.util, sticky.store, sticky.config, sticky.sandbox):
+        home = os.path.realpath(module.STATE_HOME)
+        assert home != real and not home.startswith(real + os.sep)

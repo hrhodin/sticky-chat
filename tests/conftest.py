@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -49,6 +50,11 @@ def sticky():
 
     return sticky_chat
 
+
+# Before sticky is imported, because it reads where its state lives once,
+# as it loads: without this every test that writes the config wrote yours,
+# with a test's stand-in for the program's path in every binding.
+os.environ["STICKY_HOME"] = tempfile.mkdtemp(prefix="sticky-test-home-")
 
 # The same floor sticky warns about at startup, read the same way.
 sys.path.insert(0, str(ROOT / "src"))
