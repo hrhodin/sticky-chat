@@ -82,6 +82,7 @@ from .sandbox import (
     grant,
     granted,
     home_of,
+    ids_unset,
     image_built,
     inner_command,
     installed_packages,
@@ -2680,6 +2681,17 @@ def store_unfit(target: str) -> str:
     return ""
 
 
+def heading(text: str) -> None:
+    """Set a new question apart from what is on screen above it.
+
+    A question that follows an answer in the same pane reads as more of
+    the screen that was just answered. A line of its own, in the colour of
+    things that wait for you, says that this one is new."""
+    width = max(20, min(terminal_width() - 4, 76))
+    print(f"\n  {COL_PENDING}{BOLD}{text}{RESET}\n"
+          f"  {COL_PENDING}{'─' * width}{RESET}\n", flush=True)
+
+
 def make_room(fence, can_ask: bool = True) -> str:
     """Before a build: if the disk the images are on is nearly full, offer
     this machine's other disks for them. What stands in the way, or "".
@@ -2705,7 +2717,8 @@ def make_room(fence, can_ask: bool = True) -> str:
                 f"with room: sticky-chat sandbox --fix DIR")
     if not can_ask or not sys.stdin.isatty():
         return f"{nearly}. " + elsewhere(root)[0].upper() + elsewhere(root)[1:]
-    print(f"\n  {nearly}.\n  Keep them somewhere else on this machine?\n")
+    heading("A question before the build: where to keep the images")
+    print(f"  {nearly}.\n  Keep them somewhere else on this machine?\n")
     shown = others[:5]
     for n, (path, room) in enumerate(shown, 1):
         print(f"    {n}  {path}  {DIM}{room / 1024 ** 3:.0f} GB free{RESET}")
@@ -2731,28 +2744,41 @@ def make_room(fence, can_ask: bool = True) -> str:
 
 
 def offer_store_fix(fence, asked: bool = False) -> str:
-    """Before a build: if the engine keeps its images on a network drive,
-    where builds fail, offer to keep them on a local disk instead.
+    """Before a build: mend what would make it fail in a rootless engine's
+    storage - images kept on a network drive, or an account with one user
+    id and an engine not told to make do with it.
 
     Asked, because it writes a file in your configuration; Enter means yes,
     because the build about to start cannot work otherwise. `asked` is
     `sandbox --fix`, which is the yes already. What went wrong, or "".
     """
+    if not fence or not fence.keep_id or sys.platform != "linux":
+        return ("nothing to fix: only a rootless podman's storage is set "
+                "up from here") if asked else ""
     kind = store_on_network(fence)
-    if not kind:
-        return ("nothing to fix: the image store is not on a network "
-                "filesystem") if asked else ""
-    target = store_target()
+    ids = ids_unset(fence)
+    if not kind and not ids:
+        return ("nothing to fix: the image store is on a local disk and "
+                "set up for your account") if asked else ""
+    # Where it is, unless that is the trouble.
+    target = store_target() if kind else store_place(fence)[0]
     if not target:
         return move_store(fence)
-    if not asked and ask(
-            f"sticky: {fence.cli} keeps its images on a network filesystem "
-            f"({kind}), where builds fail. Keep them in {target} instead?",
-            "y/n") != "y":
-        return ""
+    why = " and ".join(
+        ([f"keeps its images on a network filesystem ({kind}), where "
+          f"builds fail"] if kind else [])
+        + (["has one user id for your account, and has to be told to "
+            "unpack images with it"] if ids else []))
+    does = (f"Keep them in {target}" + (", set up for one id," if ids else "")
+            + " instead?") if kind else "Set it up for that?"
+    if not asked:
+        heading(f"A question before the build: {fence.cli}'s storage")
+        if ask(f"  {fence.cli} {why}. {does}", "y/n") != "y":
+            return ""
     problem = move_store(fence, target)
     print(f"sticky: {problem}" if problem else
-          f"sticky: {fence.cli} now keeps its images in {target}",
+          f"sticky: {fence.cli} now keeps its images in {target}"
+          + (", set up for an account with one user id" if ids else ""),
           file=sys.stderr)
     return problem
 
@@ -3061,7 +3087,7 @@ def move_tab(args) -> int:
                 if outcome != "save" or typed.strip().lower() != "y":
                     return 0
                 stay_open(tm)
-                why = (make_room(want, True)
+                why = (offer_store_fix(want) or make_room(want, True)
                        or build_image(image, want.cli))
                 if not why:
                     why, _ = move_blocked(want, image, command, project,
@@ -4133,11 +4159,15 @@ def cmd_grant(args) -> int:
                 + done["packages"]
             cli = fence_named(fence).cli
             stay_open(tm)
-            print(f"\n  building the image for {cli} with: "
-                  f"{' '.join(wanted) or 'no extra packages'}\n  "
-                  f"this takes a few minutes, and the tab restarts after "
-                  f"it\n", flush=True)
-            problem = (make_room(fence_named(fence), not approve)
+            problem = ((offer_store_fix(fence_named(fence))
+                        if not approve else "")
+                       or make_room(fence_named(fence), not approve))
+            if not problem:
+                print(f"\n  {BOLD}building the image for {cli} with: "
+                      f"{' '.join(wanted) or 'no extra packages'}{RESET}\n"
+                      f"  this takes a few minutes, and the tab restarts "
+                      f"after it\n", flush=True)
+            problem = (problem
                        or build_image(DEFAULT_IMAGE, cli,
                                       quiet=bool(approve), extra=wanted))
             if not problem:

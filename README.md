@@ -273,11 +273,13 @@ so is the traceback of a move that failed through a fault of sticky's own:
 the message line shows one line for a moment, and the file is what to read
 or send afterwards.
 
-A rootless podman needs a range of spare user ids for your account
+A rootless podman usually has a range of spare user ids for your account
 (`/etc/subuid`, `/etc/subgid`), and an account that comes from a directory
-service often has none. sticky asks podman before it pulls anything, says
-so, names the `usermod` line an administrator would run, and points at the
-namespace fence, which needs none.
+service often has none. It works all the same: every file in the image
+becomes yours, and the agent is root inside the box and you, with no more
+rights than you have, outside it. Podman has to be told so in its storage
+file; sticky checks before a build, offers to write that line, and
+`sticky-chat sandbox --fix` does it on its own.
 
 ### Programs the image does not have
 
