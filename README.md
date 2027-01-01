@@ -264,6 +264,15 @@ fenced), a GPU that is passed in, and what stays out of reach. A container start
 before this existed cannot be told from another one of the same project;
 restart that tab once.
 
+What would stop the move is checked in that same window before it asks. An
+image that has not been built for this machine yet is offered there, built
+while you watch, and the question follows. Anything else is said there and
+stays until you press Enter. Whatever sticky says on tmux's message line is
+also kept in `~/.sticky/messages.log`, with the time and the command, and
+so is the traceback of a move that failed through a fault of sticky's own:
+the message line shows one line for a moment, and the file is what to read
+or send afterwards.
+
 ### Programs the image does not have
 
 The image has Python with its headers, git, a C compiler and the agents. An agent that
@@ -273,7 +282,12 @@ needs more asks for Debian packages by name, the way it asks for a path:
 rebuilt with them (a few minutes, shown in the pane) and the tab restarts.
 The list is one per machine, in `~/.sticky/sandbox/packages`, because
 there is one image; unticking a row there takes the package out again. `sticky-request --rebuild`
-asks for the build alone, for what a newer sticky-chat puts in the image. A
+asks for the build alone, for what a newer sticky-chat puts in the image.
+You can have it without being asked too: the review always has a row
+"build the image again", which `b` ticks and unticks; it is ticked by
+itself when a package is added or taken out, or when one that was approved
+is not in the image. While the image builds, the review window stays open
+though you click elsewhere, so a stray click does not stop the build. A
 Dockerfile you have edited yourself is not touched: the build says which
 lines it needs. A namespace tab runs the machine's own programs, so there
 is nothing to add to.

@@ -3387,6 +3387,13 @@ class TestTheJobsOfATab:
         assert "and cannot reach" in text
         assert text.index("folders") < text.index("network") \
             < text.index("and cannot reach")
+        # A GPU that is passed in is said with what can be reached, not
+        # under what cannot.
+        monkeypatch.setattr(box, "gpu_note", lambda fence: "GPU access: 5")
+        sticky.commands.print_reach(box.PODMAN, str(tmp_path), "claude")
+        text = capsys.readouterr().out
+        assert text.index("GPU access: 5") < text.index("and cannot reach") \
+            < text.index("your git login")
 
     def test_the_line_commits_end_with_is_yours_to_word(
             self, sticky, box, tmp_path):
@@ -3446,7 +3453,10 @@ class TestTheJobsOfATab:
         assert [(r["group"], r["label"], r["held"]) for r in rows] == [
             ("image: installed on request", "cmake", True),
             ("image: installed on request", "libssl-dev", True),
-            ("image: asked for", "ninja-build", False)]
+            ("image: asked for", "ninja-build", False),
+            ("image", "build the image again", False)]
+        # Always offered, and ticked only when it is asked for or owed.
+        assert rows[-1]["on"] is False and rows[-1]["asked"] is False
         ran = []
         monkeypatch.setattr(box, "host_base", lambda: "")
         monkeypatch.setattr(
@@ -3608,10 +3618,29 @@ class TestTheJobsOfATab:
             ("image: installed on request", "cmake"),
             ("image: approved, not in the image yet", "gdb"),
             ("image: asked for", "build the image again")]
-        # Where the image cannot say, the list is believed and no build
-        # is offered.
-        assert [r["group"] for r in box.package_items()] == [
-            "image: installed on request"] * 2
+        assert rows[-1]["on"] is True
+        # Where the image cannot say, the list is believed and the build
+        # is there to tick, not ticked.
+        rows = box.package_items()
+        assert [r["group"] for r in rows] == [
+            "image: installed on request"] * 2 + ["image"]
+        assert rows[-1]["on"] is False
+        # A recipe of sticky's own from before the label is asked of the
+        # image all the same, which has no label and so holds nothing.
+        monkeypatch.setattr(
+            box.subprocess, "run", lambda command, **kw:
+            argparse.Namespace(returncode=0, stdout="\n", stderr=""))
+        old = box.DOCKERFILE.replace("sticky-chat.packages", "other")
+        os.makedirs(box.sandbox_dir(), exist_ok=True)
+        with open(box.dockerfile_path(), "w", encoding="utf-8") as fh:
+            fh.write(old)
+        assert box.installed_packages(cli="podman") is None   # yours
+        with open(box.dockerfile_path() + ".written", "w",
+                  encoding="utf-8") as fh:
+            fh.write(box._digest(old) + "\n")
+        assert box.installed_packages(cli="podman") == []
+        os.remove(box.dockerfile_path())
+        os.remove(box.dockerfile_path() + ".written")
         # And a build that fails leaves the list as it was.
         monkeypatch.setattr(box, "host_base", lambda: "")
         monkeypatch.setattr(
@@ -3620,6 +3649,102 @@ class TestTheJobsOfATab:
         assert "build failed" in box.build_image(
             cli="podman", quiet=True, extra=["cmake", "gdb", "ninja-build"])
         assert box.packages() == ["cmake", "gdb"]
+
+    def test_the_build_can_be_ticked_alone_and_goes_with_a_package(
+            self, sticky, box, monkeypatch, capsys):
+        cmds = sticky.commands
+        box.set_packages(["gdb"])
+        items = box.package_items(["cmake"])      # gdb, cmake, build
+        assert [i["label"] for i in items][-1] == "build the image again"
+
+        def answer(*typed):
+            typed = list(typed)
+            monkeypatch.setattr(cmds, "prompt_line", lambda prompt,
+                                initial="": ("save", typed.pop(0)))
+            return cmds.checklist("t", "", [dict(i) for i in items])
+
+        # Alone: `b` ticks it, and nothing else changes.
+        said, checked = answer("2", "b", "y")
+        assert said == "y" and checked == {1, 3}
+        done = cmds.apply_items("/proj", items, checked)
+        assert done["rebuild"] and not done["packages"]
+        # Not ticked and never asked for is not a refusal.
+        done = cmds.apply_items("/proj", items, {1})
+        assert not done["rebuild"] and done["refused"] == ["cmake"]
+        # With a package it is ticked along, cannot be unticked, and is
+        # let go when the package is.
+        said, checked = answer("b", "y")
+        assert checked == {1, 2, 3}
+        assert "builds the image anyway" in capsys.readouterr().out
+        said, checked = answer("2", "y")
+        assert checked == {1}
+
+    def test_what_stops_a_move_is_known_before_it_is_asked(
+            self, sticky, box, monkeypatch):
+        cmds = sticky.commands
+        monkeypatch.setattr(cmds, "unavailable", lambda fence: "")
+        monkeypatch.setattr(cmds, "image_built", lambda image, cli: False)
+        why, unbuilt = cmds.move_blocked(box.PODMAN, "img", "claude",
+                                         "/proj", [])
+        assert unbuilt and "is not built for podman yet" in why
+        # An engine that is not there is not mended by a build.
+        monkeypatch.setattr(cmds, "unavailable", lambda fence: "no podman")
+        assert cmds.move_blocked(box.PODMAN, "img", "claude", "/proj",
+                                 []) == ("no box for this tab: no podman",
+                                         False)
+        assert cmds.move_blocked(box.OFF, "img", "claude", "/proj",
+                                 []) == ("", False)
+        # From a key the refusal is said, not returned: tmux would write
+        # "returned 1" over the reason.
+        monkeypatch.setattr(cmds, "move_tab", lambda args: 1)
+        assert cmds.cmd_refence(argparse.Namespace(client="/dev/pts/0")) == 0
+        assert cmds.cmd_refence(argparse.Namespace(client=None)) == 1
+        # A fault of our own is kept where it can be read afterwards, and
+        # what was said on the message line is kept with it.
+        shown = []
+
+        class Fake:
+            def __init__(self, socket):
+                pass
+
+            def ok(self, *words):
+                shown.append(words[-1])
+
+        def broken(args):
+            raise KeyError("agent")
+
+        monkeypatch.setattr(cmds, "Tmux", Fake)
+        monkeypatch.setattr(cmds, "move_tab", broken)
+        assert cmds.cmd_refence(argparse.Namespace(
+            client="/dev/pts/0", socket="s")) == 0
+        assert "the move failed (KeyError" in shown[0]
+        with open(cmds.said_log(), encoding="utf-8") as fh:
+            text = fh.read()
+        assert "Traceback" in text and "the move failed" in text
+        with pytest.raises(KeyError):
+            cmds.cmd_refence(argparse.Namespace(client=None, socket="s"))
+
+    def test_a_build_is_not_closed_by_a_click(self, sticky, monkeypatch):
+        cmds = sticky.commands
+        set_to = []
+
+        class Fake:
+            role = "note"
+
+            def fmt(self, pane, what):
+                return self.role
+
+            def ok(self, *words):
+                set_to.append(words)
+
+        monkeypatch.setenv("TMUX_PANE", "%9")
+        cmds.stay_open(Fake())
+        assert set_to == [("set-option", "-p", "-t", "%9", "@sticky_role",
+                           "working")]
+        # Only a prompt is touched: the agent's own pane keeps its role.
+        Fake.role = "agent"
+        cmds.stay_open(Fake())
+        assert len(set_to) == 1
 
     def test_ticking_a_package_is_noted_for_the_build(self, sticky, box):
         items = box.package_items(["ninja-build", "cmake"])

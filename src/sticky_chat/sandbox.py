@@ -782,6 +782,16 @@ def write_dockerfile() -> str:
     return path
 
 
+def recipe_is_ours(there: str) -> bool:
+    """Whether the Dockerfile on disk is one sticky wrote and nobody has
+    edited since - the kind the next build replaces with the newer one."""
+    try:
+        with open(dockerfile_path() + ".written", encoding="utf-8") as fh:
+            return _digest(there) == fh.read().strip()
+    except OSError:
+        return False
+
+
 def shm_file() -> str:
     return os.path.join(sandbox_dir(), "shm")
 
@@ -904,15 +914,19 @@ def package_items(asked: list | tuple = (), rebuild: bool = False,
     # list that is ahead of it - and then the build is what is owed.
     owed = [] if installed is None else [
         name for name in have if name not in installed]
-    rebuild = rebuild or bool(owed)
+    due = rebuild or bool(owed)
+    # Always there, so that a build can be had for its own sake: ticked
+    # when it was asked for or is owed, and otherwise a row to tick.
+    again = {**row("image: asked for" if due else "image",
+                   "build the image again", False),
+             "kind": "rebuild", "mode": "rebuild", "on": due, "asked": due}
     return ([row("image: approved, not in the image yet"
                  if name in owed else "image: installed on request",
                  name, True) for name in have]
             + [row("image: asked for", name, False)
                for name in dict.fromkeys(asked)
                if valid_package(name) and name not in have]
-            + ([{**row("image: asked for", "build the image again", False),
-                 "kind": "rebuild", "mode": "rebuild"}] if rebuild else []))
+            + [again])
 
 
 def image_built(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli) -> bool:
@@ -1013,10 +1027,13 @@ def installed_packages(image: str = DEFAULT_IMAGE,
     label - and the list on disk has to be believed."""
     try:
         with open(dockerfile_path(), encoding="utf-8") as fh:
-            says = "sticky-chat.packages" in fh.read()
+            there = fh.read()
     except OSError:
-        says = "sticky-chat.packages" in DOCKERFILE
-    if not says:
+        there = DOCKERFILE
+    # A recipe of sticky's own from before the label is replaced by the
+    # next build, so its image is asked too - and, having no label, says
+    # that nothing asked for is in it, which offers the build.
+    if "sticky-chat.packages" not in there and not recipe_is_ours(there):
         return None
     try:
         done = subprocess.run(
@@ -2754,7 +2771,10 @@ def reach(fence: Fence, project: str, agent_name: str) -> list[tuple]:
     rows.append(("not", "the rest of your home, other projects, network "
                         "drives", ""))
     rows.append(("not", "programs running on this machine", ""))
-    return rows
+    # What is kept out goes last, all of it: a row of what is let in that
+    # came after one of these would read as kept out too - a GPU that is
+    # passed in, listed under "cannot reach".
+    return sorted(rows, key=lambda row: row[0] == "not")
 
 
 def apply_net(key: str, item: dict, ticked: bool,

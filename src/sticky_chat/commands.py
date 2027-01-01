@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 
 from .agents import (
@@ -157,6 +158,7 @@ from .util import (
     DIM,
     RESET,
     RESET_ROWS,
+    STATE_HOME,
     complete_path,
     die,
     log_line,
@@ -262,6 +264,21 @@ def open_prompt(tm: Tmux, command: list[str], pane: str | None,
             if store:
                 tm.ok("set-option", "-p", "-t", where, "@sticky_store", store)
     return where
+
+
+def stay_open(tm: Tmux | None) -> None:
+    """Keep the prompt this runs in on screen though you click away.
+
+    A prompt is closed by a click anywhere else, which is right for a
+    question and wrong for minutes of work: a build stopped by a stray
+    click is a build to start again. The sweep closes panes marked as a
+    prompt, so the mark is what is changed, and only on a pane that has it.
+    """
+    here = os.environ.get("TMUX_PANE", "")
+    if not tm or not here:
+        return
+    if tm.fmt(here, "#{@sticky_role}").strip() == "note":
+        tm.ok("set-option", "-p", "-t", here, "@sticky_role", "working")
 
 
 def cmd_add(args) -> int:
@@ -1638,6 +1655,32 @@ def cmd_resume(args) -> int:
     return attach(tm, None, args.client)
 
 
+def said_log() -> str:
+    return os.path.join(STATE_HOME, "messages.log")
+
+
+def said(message: str) -> None:
+    """Keep what was said, with the day and what was being run.
+
+    tmux's message line holds one line for a second or two, and the next
+    thing written there replaces it - its own `returned 1` included. What
+    went wrong is then nowhere, so it is kept here as well: a file to read
+    afterwards, and to show somebody else. Cut back when it has grown.
+    """
+    path = said_log()
+    try:
+        os.makedirs(STATE_HOME, exist_ok=True)
+        if os.path.getsize(path) > 512 * 1024:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                kept = fh.readlines()[-500:]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.writelines(kept)
+    except OSError:
+        pass
+    log_line(path, f"{time.strftime('%Y-%m-%d')} "
+                   f"[{' '.join(sys.argv[1:3])}] {message}")
+
+
 def tell(tm: Tmux, client: str | None, message: str) -> None:
     """Say something where it will be read.
 
@@ -1646,6 +1689,7 @@ def tell(tm: Tmux, client: str | None, message: str) -> None:
     message line outlives both. Without a client - `sticky-chat reopen` typed
     in a shell - the terminal that is there is the right place after all.
     """
+    said(message)
     if client:
         # `#` doubled, because tmux reads a message as a format and what is
         # said here often has a path in it - sometimes one an agent chose.
@@ -2854,7 +2898,68 @@ def gone(tm: Tmux, pane: str) -> bool:
         return True
 
 
+def move_blocked(want, image: str, command: str, project: str,
+                 extra: list) -> tuple[str, bool]:
+    """Why a tab cannot move behind `want` as things are, or "" - and
+    whether it is only that the image has not been built, which a build
+    mends.
+
+    Asked before anything is killed: a pane respawned on a command that is
+    not there dies, and a dead pane takes its window and the sidebar with
+    it.
+    """
+    if not want.needs:
+        return "", False
+    why = unavailable(want)
+    if why:
+        return f"no box for this tab: {why}", False
+    if not want.uses_image:
+        return "", False
+    # Of this engine, which is the question docker's answer cannot stand in
+    # for: the two keep separate stores, so a machine that has built the
+    # image for docker has not built it for podman.
+    if not image_built(image, want.cli):
+        return (f"{image} is not built for {want.cli} yet: run "
+                f"sticky-chat sandbox --build {want.name}"), True
+    program = (shlex.split(inner_command(command)) or [""])[0]
+    if program and not runs_in_image(image, program, extra, want.cli):
+        # The whole word, path and all: a tab running
+        # `/Users/you/bin/claude` is not asking for the `claude` the image
+        # has, and saying "no claude in it" of an image that has one sends
+        # you looking in the wrong place.
+        return (f"{image} has no {program} in it: add it to "
+                f"{dockerfile_path()} and run sticky-chat sandbox "
+                f"--build {want.name}"), False
+    # A fence that runs the host's own programs answers the same question
+    # off the path. It is asked all the same, and for the same reason: this
+    # is the last moment at which the tab is still whole.
+    return unreachable(want, command, project, extra) or "", False
+
+
 def cmd_refence(args) -> int:
+    """`refence`, for a key as well as for a shell.
+
+    A key's command that ends with 1 has tmux write `'…' returned 1` on its
+    message line, over the reason that was just put there. The reason is
+    the thing to read, so from a key the refusal is said and not returned.
+    """
+    client = getattr(args, "client", None)
+    try:
+        code = move_tab(args)
+    except Exception as exc:
+        # A fault of sticky's own is the other way to "returned 1", and
+        # from a key its traceback goes nowhere at all: kept, and said.
+        if not client:
+            raise
+        said("refence failed:\n" + traceback.format_exc().rstrip())
+        tell(Tmux(args.socket), client,
+             f"the move failed ({type(exc).__name__}: {exc}); "
+             f"the whole of it is in {said_log()}")
+        return 0
+    return 0 if code and client else code
+
+
+def move_tab(args) -> int:
     """Put a running tab behind a different fence, without closing it.
 
     `C-g B` boxes the tab you are in - the agent comes back inside a
@@ -2872,9 +2977,10 @@ def cmd_refence(args) -> int:
     `carry_history`, and the tab refuses to move rather than arrive without
     it.
 
-    Nothing here builds an image. A key you pressed should not go quiet for
-    three minutes: an image that is not there yet is said so, with the one
-    command that makes it.
+    The move itself builds no image: a key you pressed should not go quiet
+    for three minutes. An image that is not there yet is said in the prompt
+    the key opens, which offers to build it there, where the build can be
+    watched.
     """
     tm = Tmux(args.socket)
     pane = claude_pane(tm, args.pane) or args.pane
@@ -2930,6 +3036,30 @@ def cmd_refence(args) -> int:
                 except RuntimeError as exc:
                     tell(tm, args.client, f"could not ask: {exc}")
                 return 0
+            # What would stop the move is asked here, where there is a
+            # pane to say it in and to build in: said afterwards it is one
+            # line on tmux's message line, and gone with the next.
+            image = getattr(args, "sandbox_image", "") or DEFAULT_IMAGE
+            extra = list(getattr(args, "sandbox_arg", None) or [])
+            why, unbuilt = move_blocked(want, image, command, project, extra)
+            if unbuilt:
+                print(f"\n  {why}\n\n  Building it takes a few minutes, "
+                      f"once for this machine, and is shown here.")
+                outcome, typed = prompt_line("\n  build it now? y/N> ", "")
+                if outcome != "save" or typed.strip().lower() != "y":
+                    return 0
+                stay_open(tm)
+                why = (make_room(want, True)
+                       or build_image(image, want.cli))
+                if not why:
+                    why, _ = move_blocked(want, image, command, project,
+                                          extra)
+            if why:
+                print(f"\n  {COL_PENDING}The tab cannot move in:{RESET}")
+                for line in wrap(why, max(40, terminal_width() - 4), 8):
+                    print(f"  {line}")
+                prompt_line("\n  Enter closes this> ", "")
+                return 0
             if losing:
                 print_jobs(losing, where, "This restarts the tab, which stops")
             elif want is not OFF:
@@ -2950,43 +3080,10 @@ def cmd_refence(args) -> int:
 
     image = getattr(args, "sandbox_image", "") or DEFAULT_IMAGE
     extra = list(getattr(args, "sandbox_arg", None) or [])
-    if want.needs:
-        why = unavailable(want)
-        if why:
-            tell(tm, args.client, f"no box for this tab: {why}")
-            return 1
-        if want.uses_image:
-            # Of this engine, which is the question docker's answer cannot
-            # stand in for: the two keep separate stores, so a machine that
-            # has built the image for docker has not built it for podman.
-            if not image_built(image, want.cli):
-                tell(tm, args.client,
-                     f"{image} is not built for {want.cli} yet: run "
-                     f"sticky-chat sandbox --build {want.name}")
-                return 1
-            # The image installs one agent. Asked before anything is killed,
-            # because a pane respawned on a command that is not there dies,
-            # and a dead pane takes its window and the sidebar with it.
-            program = (shlex.split(inner_command(command)) or [""])[0]
-            if program and not runs_in_image(image, program, extra, want.cli):
-                # The whole word, path and all: a tab running
-                # `/Users/you/bin/claude` is not asking for the `claude` the
-                # image has, and saying "no claude in it" of an image that
-                # has one sends you looking in the wrong place.
-                tell(tm, args.client,
-                     f"{image} has no {program} in it: add it to "
-                     f"{dockerfile_path()} and run sticky-chat sandbox "
-                     f"--build {want.name}")
-                return 1
-            # A fence that runs the host's own programs answers the same
-            # question off the path - no image to check, and no container to
-            # start to find out. It is asked all the same, and for the same
-            # reason: this is the last moment at which the tab is still
-            # whole.
-            why = unreachable(want, command, project, extra)
-            if why:
-                tell(tm, args.client, why)
-                return 1
+    why, _ = move_blocked(want, image, command, project, extra)
+    if why:
+        tell(tm, args.client, why)
+        return 1
 
     session = tm.option(pane, "@sticky_session")
     # Which conversation to carry, from the three places that may know: what
@@ -3672,8 +3769,24 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
     """
     checked = {n for n, item in enumerate(items, 1) if item["on"]}
     start, note = 0, ""
+    # The row that builds the image again, if this list has one. A package
+    # ticked or taken back builds it whatever that row says, so the row is
+    # ticked along with it, and let go again if the package is.
+    build = next((n for n, item in enumerate(items, 1)
+                  if item.get("kind") == "rebuild"), 0)
+    along = False
     while True:
         can = [n for n, item in enumerate(items, 1) if not item["missing"]]
+        if build:
+            forced = any(item.get("kind") == "pkg"
+                         and (n in checked) != item["held"]
+                         for n, item in enumerate(items, 1))
+            if forced and build not in checked:
+                checked.add(build)
+                along = True
+            elif not forced and along:
+                checked.discard(build)
+                along = False
         fresh_writes = any(item["write"] and not item["held"]
                            for item in items)
         height = shutil.get_terminal_size().lines
@@ -3710,6 +3823,9 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
                         "range")
         if add:
             keys.append("  p  add a path")
+        if build:
+            keys.append(f"  b  tick or untick: build the image again "
+                        f"(row {build})")
         fixed = [line for line in head if line is not None] + warn + keys
         page = max(3, min(ROWS_SHOWN, height - len(fixed) - 9))
         pages = len(items) > page
@@ -3737,6 +3853,12 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
             continue
         if typed == "m" and pages:
             start = start + page if start + page < len(items) else 0
+            continue
+        if typed == "b" and build:
+            if build in checked and along:
+                note = "a package change builds the image anyway"
+            else:
+                checked ^= {build}
             continue
         if typed == "p" and add:
             for item in add() or []:
@@ -3773,7 +3895,7 @@ def apply_items(project: str, items: list[dict], checked: set,
         if item.get("kind") == "rebuild":
             if ticked:
                 done["rebuild"] = True
-            else:
+            elif item.get("asked", True):
                 done["refused"].append(item["label"])
             continue
         if item.get("kind") == "shm":
@@ -3998,6 +4120,7 @@ def cmd_grant(args) -> int:
                       if name not in done["packages_removed"]] \
                 + done["packages"]
             cli = fence_named(fence).cli
+            stay_open(tm)
             print(f"\n  building the image for {cli} with: "
                   f"{' '.join(wanted) or 'no extra packages'}\n  "
                   f"this takes a few minutes, and the tab restarts after "
@@ -4139,8 +4262,9 @@ def cmd_grant(args) -> int:
                 + (" Network rows take effect at once." if gate else "")
                 + (" A package rebuilds the image first, for every fenced "
                    "tab on this machine, which takes a few minutes."
-                   if any(i.get("kind") in ("pkg", "rebuild")
-                          and not i["held"] for i in items) else "")
+                   if any((i.get("kind") == "pkg" and not i["held"])
+                          or (i.get("kind") == "rebuild" and i["on"])
+                          for i in items) else "")
                 if fenced else "",
                 "A change to paths restarts this tab and stops what the "
                 "agent started in it." + running if fenced else "",
