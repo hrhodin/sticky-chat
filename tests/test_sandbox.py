@@ -3220,8 +3220,7 @@ class TestTheGpuUnderWindows:
             "--device", "/dev/nvidia0",
             "-v", f"{lib}/libcuda.so.595.71.05:{lib}/libcuda.so.1:ro",
             "-v", f"{lib}/libcuda.so.595.71.05:{lib}/libcuda.so:ro",
-            "-e", f"TRITON_LIBCUDA_PATH={lib}",
-            "--shm-size", "8g"]
+            "-e", f"TRITON_LIBCUDA_PATH={lib}"]
         assert box.gpu_args(box.BWRAP) == ["--dev-bind", "/dev/nvidia0",
                                            "/dev/nvidia0"]
         assert box.gpu_route(box.DOCKER) == "devices"
@@ -3432,7 +3431,7 @@ class TestTheJobsOfATab:
             or argparse.Namespace(returncode=0, stderr=""))
         assert box.build_image(cli="podman") == ""
         assert "PACKAGES=cmake libssl-dev" in ran[0]
-        assert "gcc libc6-dev" in box.DOCKERFILE
+        assert "gcc libc6-dev python3-dev" in box.DOCKERFILE
         # A recipe you made your own before there was a list is not built
         # without them and not edited: it is said.
         with open(box.dockerfile_path(), "w", encoding="utf-8") as fh:
@@ -3466,7 +3465,37 @@ class TestTheJobsOfATab:
         assert f"{lib}/libcuda.so.595.71:{lib}/libcuda.so.1:ro" in words
         assert f"{lib}/libcuda.so.595.71:{lib}/libcuda.so:ro" in words
         assert f"TRITON_LIBCUDA_PATH={lib}" in words
-        assert words[-2:] == ["--shm-size", "8g"]
+        # Room for a data loader's workers with the card, more when said,
+        # and the engine's own where there is neither.
+        assert box.shm_args(box.PODMAN) == ["--shm-size", "8g"]
+        box.set_shm("32G")
+        assert box.shm_args(box.PODMAN) == ["--shm-size", "32g"]
+        assert box.shm_args(box.BWRAP) == []
+        box.set_shm("default")
+        monkeypatch.setattr(box, "gpu_devices", lambda: [])
+        assert box.shm_args(box.PODMAN) == []
+
+    def test_more_shared_memory_is_asked_for_like_anything_else(
+            self, sticky, box, tmp_path):
+        home, project = str(tmp_path / "home"), str(tmp_path / "proj")
+        os.makedirs(os.path.join(home, box.REQUESTS))
+        os.makedirs(project)
+        with open(os.path.join(home, box.REQUESTS, "1-1"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{project}\nworkers die\nshm\t1g --privileged\n"
+                     "shm\t32g\n")
+        (request,) = box.requests_for(home, project)
+        assert request["shm"] == "32g"
+        items = box.shm_items("32g")
+        done = sticky.commands.apply_items("/proj", items, {1})
+        assert done["shm"] == "32g"
+        assert "up to 32g" in sticky.commands.outcome_text(done, True)
+        box.set_shm("32g")
+        (held,) = box.shm_items("32g")
+        assert held["held"] and held["group"] == "memory: set now"
+        done = sticky.commands.apply_items("/proj", [held], set())
+        assert done["shm"] == "default"
+        assert "--shm 32g" in box.BRIEF
 
     def test_the_keys_ask_first(self):
         from sticky_chat import config

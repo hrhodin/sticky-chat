@@ -236,11 +236,11 @@ RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/00no-sandbox
 # base matched to the host it is the same minor version, and the venv runs.
 # A C compiler because things compile at run time without saying so: Triton
 # builds a small helper the first time a kernel runs, and pip builds what
-# has no wheel.
+# has no wheel - both against Python's headers, which is python3-dev.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
         --no-install-recommends \\
         ca-certificates curl git less procps ripgrep python3 python3-venv \\
-        gcc libc6-dev \\
+        gcc libc6-dev python3-dev \\
     && rm -rf /var/lib/apt/lists/*
 
 # What an agent asked for and you approved (`sticky-request --pkg`, C-g G):
@@ -779,6 +779,78 @@ def write_dockerfile() -> str:
     with open(mark, "w", encoding="utf-8") as fh:
         fh.write(_digest(DOCKERFILE) + "\n")
     return path
+
+
+def shm_file() -> str:
+    return os.path.join(sandbox_dir(), "shm")
+
+
+SHM_SIZE = re.compile(r"[1-9][0-9]{0,3}[mg]")
+SHM_WITH_GPU = "8g"
+
+
+def valid_shm(size: str) -> bool:
+    """A size the engines take, in megabytes or gigabytes: `512m`, `32g`."""
+    return bool(SHM_SIZE.fullmatch(size or ""))
+
+
+def shm_setting() -> str:
+    """The shared memory said for container tabs on this machine, or ""."""
+    try:
+        with open(shm_file(), encoding="utf-8") as fh:
+            said = fh.read().strip().lower()
+    except OSError:
+        return ""
+    return said if valid_shm(said) else ""
+
+
+def set_shm(size: str) -> None:
+    """Say it, or with anything that is not a size take it back."""
+    os.makedirs(sandbox_dir(), exist_ok=True)
+    size = (size or "").strip().lower()
+    if valid_shm(size):
+        with open(shm_file(), "w", encoding="utf-8") as fh:
+            fh.write(size + "\n")
+    else:
+        try:
+            os.unlink(shm_file())
+        except OSError:
+            pass
+
+
+def shm_size(fence: Fence) -> str:
+    """How large a container tab's /dev/shm is made, or "" for the
+    engine's own 64 MB.
+
+    A data loader with workers passes its batches through it, and 64 MB is
+    "bus error", or a worker killed, a few steps into training: so a tab
+    that is given a card is given room as well, and what was said for this
+    machine goes for every tab. A ceiling and not a reservation - memory is
+    taken as it is used. A namespace has the machine's own.
+    """
+    if not fence.cli:
+        return ""
+    return shm_setting() or (SHM_WITH_GPU if gpu_devices() else "")
+
+
+def shm_args(fence: Fence) -> list[str]:
+    size = shm_size(fence)
+    return ["--shm-size", size] if size else []
+
+
+def shm_items(asked: str = "") -> list[dict]:
+    """Shared memory as rows for the checklist: what is set, and what is
+    asked for."""
+    def row(group, size, held):
+        return {"group": group, "label": f"shared memory {size}",
+                "kind": "shm", "size": size, "mode": "/dev/shm",
+                "note": "" if held else "(restarts the tab)", "on": True,
+                "write": False, "held": held, "missing": False}
+
+    have = shm_setting()
+    return (([row("memory: set now", have, True)] if have else [])
+            + ([row("memory: asked for", asked, False)]
+               if valid_shm(asked) and asked != have else []))
 
 
 def packages_file() -> str:
@@ -1720,6 +1792,8 @@ while [ $# -gt 0 ]; do
 " ;;
     --pkg) shift; list="${list}pkg	$1
 " ;;
+    --shm) shift; list="${list}shm	$1
+" ;;
     /*) list="$list$mode	$1
 " ;;
     *) why="$*"; break ;;
@@ -1727,7 +1801,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$list" ]; then
-  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--why reason]" >&2
+  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--shm SIZE] [--why reason]" >&2
   exit 2
 fi
 dir="$HOME/%s"
@@ -1793,6 +1867,12 @@ name:
 
 If the user allows it the image is rebuilt with it, which takes a few
 minutes, and this tab restarts as for a path.
+
+A container's shared memory (/dev/shm) is limited - `df -h /dev/shm` says
+to what. If data-loader workers die with "bus error" or "no space left on
+device" there, ask for more, in m or g:
+
+    {command} --shm 32g --why the reason
 {BRIEF_END}
 """
 
@@ -1958,9 +2038,13 @@ def requests_for(home: str, project: str) -> list[dict]:
         if len(rows) < 3 or not (under(rows[0], here)
                                  or under(os.path.realpath(rows[0]), real)):
             continue
-        items, net, pkgs = [], [], []
+        items, net, pkgs, shm = [], [], [], ""
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
+            if tab and mode == "shm":
+                if valid_shm(path.strip().lower()):
+                    shm = path.strip().lower()
+                continue
             if tab and mode == "pkg":
                 if valid_package(path.strip()) \
                         and path.strip() not in pkgs:
@@ -1977,12 +2061,12 @@ def requests_for(home: str, project: str) -> list[dict]:
             if (tab and mode in ("read", "write") and path.startswith("/")
                     and path.isprintable()):
                 items.append((os.path.normpath(path), mode == "write"))
-        if items or net or pkgs:
+        if items or net or pkgs or shm:
             found.append({"file": os.path.join(folder, name),
                           "why": plain(rows[1].strip()),
                           "items": items[:REQUEST_PATHS],
                           "net": net[:REQUEST_PATHS],
-                          "pkgs": pkgs[:REQUEST_PATHS]})
+                          "pkgs": pkgs[:REQUEST_PATHS], "shm": shm})
     return found
 
 
@@ -2470,6 +2554,9 @@ def reach(fence: Fence, project: str, agent_name: str) -> list[tuple]:
     for path, write, _ in granted_rows(project):
         rows.append(("folders", path,
                      "read and write" if write else "read only"))
+    if shm_size(fence):
+        rows.append(("memory", f"shared memory up to {shm_size(fence)}",
+                     "/dev/shm, for data-loader workers"))
     if fence.uses_image and packages():
         rows.append(("image", "with " + ", ".join(packages()),
                      "installed on request"))
@@ -2643,14 +2730,9 @@ def gpu_args(fence: Fence) -> list[str]:
         # that asks `ldconfig -p` where it is does not, because the image's
         # cache was written before the file was mounted and the agent is not
         # root to write it again. Triton asks that way, and takes this
-        # instead. Seen on saalegge: a kernel's first compile stopped on
+        # instead. Seen with rootless podman: a kernel's first compile stopped on
         # "libcuda.so cannot found".
         words += ["-e", f"TRITON_LIBCUDA_PATH={cuda}"]
-    # A container's /dev/shm is 64 MB, and a PyTorch data loader with
-    # workers passes its batches through it: "bus error", or a worker
-    # killed, a few steps into training. Memory that is only taken when
-    # used.
-    words += ["--shm-size", "8g"]
     smi = shutil.which("nvidia-smi")
     if smi:
         words += ["-v", f"{os.path.realpath(smi)}:/usr/bin/nvidia-smi:ro"]
@@ -3132,7 +3214,8 @@ def refence(command: str, fence: Fence, project: str, agent: Agent,
     # What the project has been granted, ahead of what this one command
     # line asked for, so an argument of yours still has the last word.
     net = net_args(fence, project, agent.name)
-    extra = [*gpu_args(fence), *tool_args(fence, agent.name), *net,
+    extra = [*gpu_args(fence), *shm_args(fence),
+             *tool_args(fence, agent.name), *net,
              *grant_args(fence, granted_rows(project)), *(extra or [])]
     if fence is BWRAP:
         return bwrap_command(

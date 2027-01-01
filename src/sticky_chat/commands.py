@@ -97,7 +97,10 @@ from .sandbox import (
     set_attribution,
     set_net,
     set_packages,
+    set_shm,
     settle,
+    shm_items,
+    shm_setting,
     split_command,
     stop_gates,
     store_notes,
@@ -107,6 +110,7 @@ from .sandbox import (
     try_out,
     unavailable,
     unreachable,
+    valid_shm,
     warm_up,
     what_to_do,
 )
@@ -3667,9 +3671,17 @@ def apply_items(project: str, items: list[dict], checked: set,
     """
     done = {"granted": [], "withdrawn": [], "refused": [], "problem": "",
             "net": [], "net_withdrawn": [], "packages": [],
-            "packages_removed": []}
+            "packages_removed": [], "shm": ""}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
+        if item.get("kind") == "shm":
+            if ticked and not item["held"]:
+                done["shm"] = item["size"]
+            elif item["held"] and not ticked:
+                done["shm"] = done["shm"] or "default"
+            elif not ticked:
+                done["refused"].append(item["label"])
+            continue
         if item.get("kind") == "pkg":
             # Only noted here: the image is built by whoever asked, who has
             # somewhere to show a build that takes minutes.
@@ -3734,6 +3746,10 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
     if done.get("net_withdrawn"):
         parts.append("Network access was withdrawn from: "
                      + some(done["net_withdrawn"]) + ".")
+    if done.get("shm"):
+        parts.append("Shared memory (/dev/shm) is now "
+                     + ("the default" if done["shm"] == "default"
+                        else "up to " + done["shm"]) + ".")
     if done.get("packages"):
         parts.append("Installed in the image: "
                      + some(done["packages"]) + ".")
@@ -3888,10 +3904,13 @@ def cmd_grant(args) -> int:
                 if not approve:
                     prompt_line("  Enter closes this> ", "")
                 return 1
+        if done["shm"]:
+            set_shm(done["shm"])
         for request in waiting:
             settle(request)
-        changed = bool(done["granted"] or done["withdrawn"] or rebuilt)
-        told = bool(waiting or done["withdrawn"] or rebuilt)
+        changed = bool(done["granted"] or done["withdrawn"] or rebuilt
+                       or done["shm"])
+        told = bool(waiting or done["withdrawn"] or rebuilt or done["shm"])
         if not changed:
             say("network: " + ", ".join(
                 [*done["net"], *(f"{label} withdrawn"
@@ -3911,6 +3930,9 @@ def cmd_grant(args) -> int:
                 for path, write in done["granted"]))
         if done["withdrawn"]:
             parts.append("taken back: " + ", ".join(done["withdrawn"]))
+        if done["shm"]:
+            parts.append("shared memory is " + ("the default again"
+                         if done["shm"] == "default" else done["shm"]))
         if done["packages"]:
             parts.append("the image now has " + ", ".join(done["packages"]))
         if done["packages_removed"]:
@@ -3934,7 +3956,10 @@ def cmd_grant(args) -> int:
         asked_pkgs = list(dict.fromkeys(
             name for request in waiting
             for name in request.get("pkgs", [])))
+        asked_shm = next((request["shm"] for request in reversed(waiting)
+                          if request.get("shm")), "")
         if boxed:
+            items += shm_items(asked_shm)
             items += package_items(asked_pkgs)
         elif asked_pkgs:
             # A namespace runs this machine's own programs, and a tab on
@@ -4098,6 +4123,15 @@ def cmd_sandbox(args) -> int:
               "(C-g G)" if args.net == "on" else
               "sticky: new tabs have an open network; anything the agent "
               "can read it can send anywhere")
+        return 0
+    if getattr(args, "shm", None):
+        if args.shm != "default" and not valid_shm(args.shm.lower()):
+            die("--shm takes a size such as 512m or 32g, or default")
+        set_shm(args.shm)
+        print("sticky: container tabs get " + (shm_setting() or "8g of "
+              "shared memory with a GPU and the engine's 64 MB without")
+              + (" of shared memory" if shm_setting() else "")
+              + "; a running tab has it from its next restart")
         return 0
     if getattr(args, "attribution", None) is not None:
         if not args.attribution.strip():

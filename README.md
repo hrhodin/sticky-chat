@@ -266,7 +266,7 @@ restart that tab once.
 
 ### Programs the image does not have
 
-The image has Python, git, a C compiler and the agents. An agent that
+The image has Python with its headers, git, a C compiler and the agents. An agent that
 needs more asks for Debian packages by name, the way it asks for a path:
 `sticky-request --pkg cmake --pkg libssl-dev --why …`. They appear in the
 `C-g G` review as rows of their own; ticked and applied, the image is
@@ -279,7 +279,12 @@ is nothing to add to.
 
 With a GPU passed in, the box also gets the driver's `libcuda` under both
 of its names, `TRITON_LIBCUDA_PATH` pointing at it, and 8 GB of shared
-memory for data-loader workers.
+memory (`/dev/shm`) for data-loader workers, where a container's own 64 MB
+ends a training run in "bus error". An agent that needs more asks with
+`sticky-request --shm 32g`, answered in the same review, and
+`sticky-chat sandbox --shm SIZE` sets it yourself (`default` takes it
+back). It is a ceiling for every container tab on the machine, not memory
+set aside.
 
 ### What commits are signed with
 

@@ -391,6 +391,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--net", metavar="on|off",
                    help="whether new container tabs reach the network only "
                         "through an allowlist you approve (default on)")
+    p.add_argument("--shm", metavar="SIZE",
+                   help="how large /dev/shm is in container tabs (512m, "
+                        "32g); `default` is 8g with a GPU and the engine's "
+                        "own 64 MB without")
     p.add_argument("--attribution", metavar="TEXT",
                    help="the line fenced Claude tabs end commit messages "
                         "with, in place of Co-Authored-By (which lists "
