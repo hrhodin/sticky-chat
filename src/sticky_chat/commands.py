@@ -2919,8 +2919,9 @@ def move_blocked(want, image: str, command: str, project: str,
     # for: the two keep separate stores, so a machine that has built the
     # image for docker has not built it for podman.
     if not image_built(image, want.cli):
-        return (f"{image} is not built for {want.cli} yet: run "
-                f"sticky-chat sandbox --build {want.name}"), True
+        return (f"{image} is not built for {want.cli} yet. The command "
+                f"that builds it: `sticky-chat sandbox --build "
+                f"{want.name}`"), True
     program = (shlex.split(inner_command(command)) or [""])[0]
     if program and not runs_in_image(image, program, extra, want.cli):
         # The whole word, path and all: a tab running
@@ -2928,8 +2929,8 @@ def move_blocked(want, image: str, command: str, project: str,
         # has, and saying "no claude in it" of an image that has one sends
         # you looking in the wrong place.
         return (f"{image} has no {program} in it: add it to "
-                f"{dockerfile_path()} and run sticky-chat sandbox "
-                f"--build {want.name}"), False
+                f"{dockerfile_path()}, then build the image with this "
+                f"command: `sticky-chat sandbox --build {want.name}`"), False
     # A fence that runs the host's own programs answers the same question
     # off the path. It is asked all the same, and for the same reason: this
     # is the last moment at which the tab is still whole.
@@ -3043,8 +3044,10 @@ def move_tab(args) -> int:
             extra = list(getattr(args, "sandbox_arg", None) or [])
             why, unbuilt = move_blocked(want, image, command, project, extra)
             if unbuilt:
-                print(f"\n  {why}\n\n  Building it takes a few minutes, "
-                      f"once for this machine, and is shown here.")
+                # Without the command: it is what `y` does here.
+                print(f"\n  {image} is not built for {want.cli} yet.\n\n"
+                      f"  Building it takes a few minutes, once for this "
+                      f"machine, and is shown here.")
                 outcome, typed = prompt_line("\n  build it now? y/N> ", "")
                 if outcome != "save" or typed.strip().lower() != "y":
                     return 0
