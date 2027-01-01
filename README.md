@@ -273,6 +273,12 @@ so is the traceback of a move that failed through a fault of sticky's own:
 the message line shows one line for a moment, and the file is what to read
 or send afterwards.
 
+A rootless podman needs a range of spare user ids for your account
+(`/etc/subuid`, `/etc/subgid`), and an account that comes from a directory
+service often has none. sticky asks podman before it pulls anything, says
+so, names the `usermod` line an administrator would run, and points at the
+namespace fence, which needs none.
+
 ### Programs the image does not have
 
 The image has Python with its headers, git, a C compiler and the agents. An agent that

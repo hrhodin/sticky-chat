@@ -60,6 +60,8 @@ def box(sticky, monkeypatch):
         found.real_build_scratch = found.build_scratch
     monkeypatch.setattr(found, "build_scratch", lambda fence: "")
     monkeypatch.setattr(found, "disk_full", lambda fence: "")
+    found.real_no_spare_ids = found.no_spare_ids
+    monkeypatch.setattr(found, "no_spare_ids", lambda fence: "")
     if not hasattr(found, "real_sweep_images"):
         found.real_sweep_images = found.sweep_images
         found.real_image_id = found.image_id
@@ -3723,6 +3725,28 @@ class TestTheJobsOfATab:
         assert "Traceback" in text and "the move failed" in text
         with pytest.raises(KeyError):
             cmds.cmd_refence(argparse.Namespace(client=None, socket="s"))
+
+    def test_an_account_with_no_spare_ids_is_said_before_the_pull(
+            self, sticky, box, monkeypatch):
+        monkeypatch.setattr(box.sys, "platform", "linux")
+        monkeypatch.setattr(box.os, "getuid", lambda: 30414)
+        monkeypatch.setattr(box.pwd, "getpwuid", lambda uid:
+                            argparse.Namespace(pw_name="someone"))
+        monkeypatch.setattr(box, "unavailable", lambda fence: "")
+        maps = {"out": "         0      30414          1\n"}
+        monkeypatch.setattr(
+            box.subprocess, "run", lambda command, **kw:
+            argparse.Namespace(returncode=0, stdout=maps["out"], stderr=""))
+        box._IDS.clear()
+        why = box.real_no_spare_ids(box.PODMAN)
+        assert "no spare user ids" in why and "--add-subuids" in why
+        assert "someone" in why and "sandbox --set bwrap" in why
+        # With a range of its own, and for an engine with a daemon, nothing.
+        box._IDS.clear()
+        maps["out"] += "         1     100000      65536\n"
+        assert box.real_no_spare_ids(box.PODMAN) == ""
+        assert box.real_no_spare_ids(box.DOCKER) == ""
+        box._IDS.clear()
 
     def test_a_build_is_not_closed_by_a_click(self, sticky, monkeypatch):
         cmds = sticky.commands

@@ -485,7 +485,60 @@ def unavailable(fence: Fence) -> str:
         return fence.down or f"{fence.cli} is not answering"
     if fence is BWRAP:
         return namespaces_refused()
-    return ""
+    return no_spare_ids(fence)
+
+
+_IDS: dict[str, int] = {}
+
+
+def mapped_ids(cli: str) -> int:
+    """How many user ids a rootless `cli` can use in a container, or 0 if
+    that could not be asked. Read off the namespace it makes, because where
+    the ranges come from differs - a file, or a directory service - and
+    what it ends up with is the one thing that is the same everywhere."""
+    if cli not in _IDS:
+        try:
+            done = subprocess.run(
+                [cli, "unshare", "cat", "/proc/self/uid_map"],
+                capture_output=True, text=True, timeout=20)
+            rows = [line.split() for line in done.stdout.splitlines()]
+            _IDS[cli] = 0 if done.returncode else sum(
+                int(row[2]) for row in rows
+                if len(row) == 3 and row[2].isdigit())
+        except (OSError, subprocess.SubprocessError):
+            _IDS[cli] = 0
+    return _IDS[cli]
+
+
+def no_spare_ids(fence: Fence) -> str:
+    """Why a rootless engine cannot hold an image on this machine, or "".
+
+    An image has files of more accounts than one - root's, and a group or
+    two of the system's - and a rootless engine stands in for them with a
+    range of spare ids the machine has set aside for you. An account from a
+    directory service often has none: the engine then has your own id and
+    no other, and the first layer that holds a file of anybody else's is
+    refused, forty lines into a pull, in words about `lchown`. Said before
+    that, with who can mend it and what works meanwhile.
+    """
+    if not fence.keep_id or sys.platform != "linux" or os.getuid() == 0:
+        return ""
+    if mapped_ids(fence.cli) != 1:
+        return ""
+    try:
+        login = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        login = "YOU"
+    text = (f"{fence.cli} has no spare user ids for your account on this "
+            f"machine (nothing for {login} in /etc/subuid and /etc/subgid), "
+            f"and cannot unpack an image without them. That takes an "
+            f"administrator: `usermod --add-subuids 100000-165535 "
+            f"--add-subgids 100000-165535 {login}`, and then "
+            f"`{fence.cli} system migrate` as you.")
+    if not unavailable(BWRAP):
+        text += (" The namespace fence needs none and works here now: "
+                 "`sticky-chat sandbox --set bwrap`, then C-g B.")
+    return text
 
 
 # Asked once per process, and asked early. The answer costs the best part of
@@ -1110,7 +1163,7 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
             shutil.rmtree(scratch, ignore_errors=True)
     if code:
         tail = last if quiet else []
-        full = disk_full(fence) if fence else ""
+        full = (no_spare_ids(fence) or disk_full(fence)) if fence else ""
         if full:
             return "\n".join([f"{cli} build failed", *tail, full,
                               f"all of it is in {build_log()}"])
