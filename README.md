@@ -318,6 +318,9 @@ ends in "no space left on device". `sticky-chat sandbox --fix DIR` keeps
 the images in a directory you name on a local disk with room, and the next
 build fills it; the old store is left for you to delete once no tab runs
 from it. The build's scratch files go beside the store, not in `/var/tmp`.
+Before the first image on a machine you are asked where to keep them,
+whatever room there is: Enter keeps them where podman has them, and the
+machine's other disks are listed with what they have free.
 
 What the last build printed is kept whole in
 `~/.sticky/sandbox/build.log`, since the pane it ran in closes. A package

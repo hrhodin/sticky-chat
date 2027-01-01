@@ -2692,19 +2692,28 @@ def heading(text: str) -> None:
           f"  {COL_PENDING}{'─' * width}{RESET}\n", flush=True)
 
 
-def make_room(fence, can_ask: bool = True) -> str:
-    """Before a build: if the disk the images are on is nearly full, offer
-    this machine's other disks for them. What stands in the way, or "".
+def make_room(fence, can_ask: bool = True, first: bool = False) -> str:
+    """Before a build: where the images are kept, when that is a question.
+    What stands in the way, or "".
 
-    Asked first and not after, because the build finds out by failing, ten
-    minutes in and forty lines from the bottom. Enter takes the roomiest
-    disk. The old store is left where it is - a tab may be running from it -
-    and named, so that it can be deleted when none is.
+    It is one when the disk they are on is nearly full - asked first and
+    not after, because the build finds out by failing, ten minutes in and
+    forty lines from the bottom - and before the `first` image on a
+    machine, whatever room there is: images are gigabytes, they stay, and
+    the disk an engine picks by itself is the system's or your home's,
+    where room is often what there is least of. Enter keeps them where
+    they are if that can work, and otherwise takes the roomiest disk. An
+    old store is left where it is - a tab may be running from it - and
+    named, so that it can be deleted when none is.
     """
     if not fence or not fence.keep_id or sys.platform != "linux":
         return ""
     root, free = store_room(fence)
-    if free is None or free >= BUILD_ROOM:
+    if free is None:
+        return ""
+    short = free < BUILD_ROOM
+    asking = can_ask and sys.stdin.isatty()
+    if not short and not (first and asking):
         return ""
     others = [(path, room) for path, room in store_candidates()
               if filesystem_of(os.path.dirname(path)) != ""
@@ -2714,18 +2723,27 @@ def make_room(fence, can_ask: bool = True) -> str:
               f"{free / 1024 ** 3:.1f} GB free: too little to build in")
     if not others:
         return (f"{nearly}. Free some, or name a directory on a local disk "
-                f"with room: sticky-chat sandbox --fix DIR")
-    if not can_ask or not sys.stdin.isatty():
+                f"with room: sticky-chat sandbox --fix DIR") if short else ""
+    if not asking:
         return f"{nearly}. " + elsewhere(root)[0].upper() + elsewhere(root)[1:]
     heading("A question before the build: where to keep the images")
-    print(f"  {nearly}.\n  Keep them somewhere else on this machine?\n")
     shown = others[:5]
+    if short:
+        print(f"  {nearly}.\n  Keep them somewhere else on this machine?\n")
+    else:
+        print(f"  {fence.cli} would keep its images in {root}, on a disk "
+              f"with {free / 1024 ** 3:.0f} GB free.\n  An image is a few "
+              f"GB, and each rebuild needs that much again for a while.\n")
+        print(f"    k  keep them there  {DIM}(Enter){RESET}")
     for n, (path, room) in enumerate(shown, 1):
         print(f"    {n}  {path}  {DIM}{room / 1024 ** 3:.0f} GB free{RESET}")
     print("    p  a path you type")
     print("    n  leave them, and do not build\n")
     answer = ask("  which", "/".join(
-        [*(str(n) for n in range(1, len(shown) + 1)), "p", "n"]))
+        [*([] if short else ["k"]),
+         *(str(n) for n in range(1, len(shown) + 1)), "p", "n"]))
+    if answer == "k" and not short:
+        return ""
     if answer == "p":
         target = typed_store()
         if not target:
@@ -3128,7 +3146,8 @@ def move_tab(args) -> int:
                 if outcome != "save" or typed.strip().lower() != "y":
                     return 0
                 stay_open(tm)
-                why = (offer_store_fix(want) or make_room(want, True)
+                why = (offer_store_fix(want)
+                       or make_room(want, True, first=True)
                        or build_image(image, want.cli))
                 if not why:
                     why, _ = move_blocked(want, image, command, project,
@@ -4202,7 +4221,9 @@ def cmd_grant(args) -> int:
             stay_open(tm)
             problem = ((offer_store_fix(fence_named(fence))
                         if not approve else "")
-                       or make_room(fence_named(fence), not approve))
+                       or make_room(fence_named(fence), not approve,
+                                    first=not image_built(DEFAULT_IMAGE,
+                                                          cli)))
             if not problem:
                 print(f"\n  {BOLD}building the image for {cli} with: "
                       f"{' '.join(wanted) or 'no extra packages'}{RESET}\n"
@@ -4432,7 +4453,8 @@ def cmd_sandbox(args) -> int:
             die(why)
         image = args.sandbox_image or DEFAULT_IMAGE
         offer_store_fix(fence)
-        problem = make_room(fence) or build_image(image, fence.cli)
+        problem = (make_room(fence, first=not image_built(image, fence.cli))
+                   or build_image(image, fence.cli))
         if problem:
             die(problem)
         print(f"sticky: built {image} for {fence.cli}")

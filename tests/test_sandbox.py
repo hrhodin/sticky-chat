@@ -3599,6 +3599,47 @@ class TestTheJobsOfATab:
                             lambda fence: (old, 50 * 1024 ** 3))
         assert commands.make_room(box.PODMAN, can_ask=False) == ""
         assert commands.make_room(box.DOCKER, can_ask=False) == ""
+        assert commands.make_room(box.PODMAN, first=True) == ""  # no tty
+
+    def test_where_the_images_go_is_asked_before_the_first_build(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        commands = sticky.commands
+        old = str(tmp_path / "old")
+        os.makedirs(old)
+        moved = []
+        monkeypatch.setattr(commands.sys, "platform", "linux")
+        monkeypatch.setattr(commands.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(commands, "store_room",
+                            lambda fence: (old, 50 * 1024 ** 3))
+        monkeypatch.setattr(commands, "store_candidates", lambda: [
+            ("/big/me/containers", 600 * 1024 ** 3)])
+        monkeypatch.setattr(commands, "filesystem_of", lambda path: "ext4")
+        monkeypatch.setattr(commands, "_same_disk", lambda path, disk: False)
+        monkeypatch.setattr(commands, "move_store", lambda fence, target:
+                            moved.append(target) or "")
+        asked = []
+
+        def answer(reply):
+            monkeypatch.setattr(commands, "ask", lambda question, choices:
+                                asked.append(choices) or reply)
+
+        # With room where they are, keeping them there is the first
+        # answer, and nothing moves.
+        answer("k")
+        assert commands.make_room(box.PODMAN, first=True) == ""
+        assert asked == ["k/1/p/n"] and not moved
+        said = capsys.readouterr().out
+        assert "50 GB free" in said and "/big/me/containers" in said
+        answer("1")
+        assert commands.make_room(box.PODMAN, first=True) == ""
+        assert moved == ["/big/me/containers"]
+        # Not before a build that is not the first, and not when the
+        # machine has nowhere else to offer.
+        asked.clear()
+        assert commands.make_room(box.PODMAN) == ""
+        monkeypatch.setattr(commands, "store_candidates", lambda: [])
+        assert commands.make_room(box.PODMAN, first=True) == ""
+        assert not asked
 
     def test_what_a_build_said_is_kept(self, sticky, box):
         code, tail = box.real_run_logged(
