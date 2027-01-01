@@ -3818,6 +3818,29 @@ class TestTheJobsOfATab:
         conf.write_text("")
         assert box.unavailable(box.PODMAN) == ""
 
+    def test_the_warning_is_shown_only_when_a_tick_would_restart(
+            self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        row = {"group": "g", "mode": "m", "note": "", "write": False,
+               "held": False, "missing": False}
+        items = [{**row, "kind": "ref", "label": "a ref", "on": True},
+                 {**row, "kind": "rebuild", "label": "build", "on": False}]
+
+        def screen(*typed):
+            typed = list(typed)
+            monkeypatch.setattr(cmds, "prompt_line", lambda prompt,
+                                initial="": ("save", typed.pop(0)))
+            cmds.checklist("t", "", [dict(i) for i in items],
+                           "JOBS ARE STOPPED", calm="NOTHING RESTARTS")
+            return capsys.readouterr().out
+
+        # Only the network row ticked: no restart, so no warning.
+        out = screen("y")
+        assert "NOTHING RESTARTS" in out and "JOBS ARE STOPPED" not in out
+        # Ticking the build brings the warning, for that screen.
+        out = screen("2", "y").split("\033[2J")[-1]
+        assert "JOBS ARE STOPPED" in out and "NOTHING RESTARTS" not in out
+
     def test_a_build_is_not_closed_by_a_click(self, sticky, monkeypatch):
         cmds = sticky.commands
         set_to = []

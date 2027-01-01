@@ -3864,7 +3864,8 @@ def numbers_in(text: str, top: int) -> set[int] | None:
 
 def checklist(title: str, why: str, items: list[dict], warning: str = "",
               short_warning: str = "", asked: bool = False,
-              add=None, stopped: bool = False) -> tuple[str, set]:
+              add=None, stopped: bool = False,
+              calm: str = "") -> tuple[str, set]:
     """Show numbered rows with boxes and take one answer: `y`, `a`, `r`,
     `n`, or "" for later - and the numbers ticked when it was given.
 
@@ -3921,8 +3922,20 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
                    f"{RESET}" if why else ""),
                 "" if not tight else None]
         said = short_warning if tight and short_warning else warning
-        warn = [f"  {COL_PENDING}{line}{RESET}"
-                for line in wrap(said, width, 4)] if said else []
+        # The warning is about a restart, and is shown while what is
+        # ticked would cause one. A list whose only change is to the
+        # network restarts nothing - the gate reads its list again by
+        # itself - and a warning about lost jobs over it is a reason to
+        # refuse something harmless. `calm` is said then instead.
+        restarts = any(
+            item.get("kind") not in ("host", "repo", "ref", "all")
+            and not item["missing"] and (n in checked) != item["held"]
+            for n, item in enumerate(items, 1))
+        if calm and not restarts:
+            warn = [f"  {DIM}{line}{RESET}" for line in wrap(calm, width, 3)]
+        else:
+            warn = [f"  {COL_PENDING}{line}{RESET}"
+                    for line in wrap(said, width, 4)] if said else []
         if stopped:
             warn.append(f"  {COL_PENDING}You stopped the search for links, "
                         f"so there may be more.{RESET}")
@@ -4538,7 +4551,11 @@ def cmd_grant(args) -> int:
                    "tabs at their next restart." if boxed else "")
                 if fenced else "",
                 asked=bool(waiting), add=typed_path,
-                stopped=plan["stopped"])
+                stopped=plan["stopped"],
+                calm=("What is ticked now does not restart the tab, and "
+                      "nothing running in it is stopped"
+                      + (": network rows take effect at once." if gate
+                         else ".")) if fenced else "")
         if answer == "":
             return 0
         if answer in ("n", "q"):
