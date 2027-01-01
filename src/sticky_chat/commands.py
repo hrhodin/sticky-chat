@@ -2764,17 +2764,57 @@ def offer_store_fix(fence, asked: bool = False) -> str:
     target = store_target() if kind else store_place(fence)[0]
     if not target:
         return move_store(fence)
-    why = " and ".join(
-        ([f"keeps its images on a network filesystem ({kind}), where "
-          f"builds fail"] if kind else [])
-        + (["has one user id for your account, and has to be told to "
-            "unpack images with it"] if ids else []))
-    does = (f"Keep them in {target}" + (", set up for one id," if ids else "")
-            + " instead?") if kind else "Set it up for that?"
+    if not asked and not kind:
+        # One id, and the store where it should be: nothing to decide.
+        # The build cannot work otherwise, the agent gets no more rights
+        # by it than you have, and the file that was there is kept - so
+        # it is done, and said.
+        conf = store_place(fence)[1]
+        problem = move_store(fence, target)
+        print(f"  {problem}" if problem else
+              f"  {DIM}Set {fence.cli} up for this machine, where your "
+              f"account has one user id: every file in the box is yours, "
+              f"and the agent is root inside it and you outside. Written "
+              f"to {conf}.{RESET}\n", flush=True)
+        return problem
     if not asked:
-        heading(f"A question before the build: {fence.cli}'s storage")
-        if ask(f"  {fence.cli} {why}. {does}", "y/n") != "y":
-            return ""
+        # Said as what it means for you, not as what the engine lacks: the
+        # question is whether to let a file be written, and what is
+        # different afterwards.
+        conf = store_place(fence)[1]
+        heading(f"A question before the build: setting {fence.cli} up")
+        lines = []
+        if kind:
+            lines += [
+                f"{fence.cli} keeps its images in your home, which is on a "
+                f"network drive ({kind}). Builds fail there.",
+                f"They would be kept in {target} instead, on this machine's "
+                f"own disk.", ""]
+        if ids:
+            lines += [
+                f"{fence.cli} cannot unpack an image for your account as "
+                f"this machine is set up, so the build would fail.",
+                "An image holds files of several system accounts, and this "
+                "machine has given your account no spare ids to stand in "
+                "for them.",
+                f"{fence.cli} can be told to make every file in the box "
+                f"yours instead. The agent is then root inside the box; "
+                f"outside the box that is your own account, with no more "
+                f"rights than you have now.", ""]
+        lines += [
+            f"This writes {conf}"
+            + (", keeping the file that is there as .before-sticky."
+               if os.path.exists(conf) else "."),
+            "Nothing else on the machine changes, and n leaves it as it "
+            "is and does not build."]
+        width = max(40, terminal_width() - 4)
+        for line in lines:
+            for part in wrap(line, width, 6) if line else [""]:
+                print(f"  {part}")
+        print()
+        if ask(f"  set {fence.cli} up this way?", "y/n") != "y":
+            return (f"{fence.cli} was left as it is, and cannot build the "
+                    f"image that way")
     problem = move_store(fence, target)
     print(f"sticky: {problem}" if problem else
           f"sticky: {fence.cli} now keeps its images in {target}"

@@ -3742,12 +3742,28 @@ class TestTheJobsOfATab:
         assert box.ids_unset(box.PODMAN)
         assert "sandbox --fix" in box.ids_note(box.PODMAN)
         assert not box.ids_unset(box.DOCKER)
-        # The fix keeps the store where it is and adds the one line.
-        assert cmds.offer_store_fix(box.PODMAN, asked=True) == ""
+        # Nothing to decide, so nothing is asked: before a build the one
+        # line is written, the store stays where it is, and it is said.
+        monkeypatch.setattr(cmds, "ask", lambda question, choices: 1 / 0)
+        assert cmds.offer_store_fix(box.PODMAN) == ""
         text = conf.read_text()
         assert f'graphroot = "{root}"' in text
         assert 'ignore_chown_errors = "true"' in text
-        assert "one user id" in capsys.readouterr().err
+        said = capsys.readouterr().out
+        assert "one user id" in said and str(conf) in said
+        # A store on a network drive moves the images, and that is asked,
+        # in words about what it means; n builds nothing.
+        conf.unlink()
+        monkeypatch.setattr(cmds, "store_on_network", lambda fence: "ceph")
+        monkeypatch.setattr(cmds, "store_target", lambda: root)
+        monkeypatch.setattr(cmds, "ask", lambda question, choices: "n")
+        assert "left as it is" in cmds.offer_store_fix(box.PODMAN)
+        said = " ".join(capsys.readouterr().out.split())
+        assert "no more rights than you have now" in said
+        assert "network drive (ceph)" in said and not conf.exists()
+        monkeypatch.setattr(cmds, "store_on_network", lambda fence: "")
+        assert cmds.offer_store_fix(box.PODMAN, asked=True) == ""
+        capsys.readouterr()
         assert not box.ids_unset(box.PODMAN)
         assert "nothing to fix" in cmds.offer_store_fix(box.PODMAN,
                                                         asked=True)
