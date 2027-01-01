@@ -264,6 +264,23 @@ fenced), a GPU that is passed in, and what stays out of reach. A container start
 before this existed cannot be told from another one of the same project;
 restart that tab once.
 
+### Programs the image does not have
+
+The image has Python, git, a C compiler and the agents. An agent that
+needs more asks for Debian packages by name, the way it asks for a path:
+`sticky-request --pkg cmake --pkg libssl-dev --why …`. They appear in the
+`C-g G` review as rows of their own; ticked and applied, the image is
+rebuilt with them (a few minutes, shown in the pane) and the tab restarts.
+The list is one per machine, in `~/.sticky/sandbox/packages`, because
+there is one image; unticking a row there takes the package out again. A
+Dockerfile you have edited yourself is not touched: the build says which
+lines it needs. A namespace tab runs the machine's own programs, so there
+is nothing to add to.
+
+With a GPU passed in, the box also gets the driver's `libcuda` under both
+of its names, `TRITON_LIBCUDA_PATH` pointing at it, and 8 GB of shared
+memory for data-loader workers.
+
 ### What commits are signed with
 
 Claude Code ends the commits it writes with `Co-Authored-By: Claude …`,

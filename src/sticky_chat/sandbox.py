@@ -101,6 +101,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import signal
@@ -233,10 +234,23 @@ RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/00no-sandbox
 
 # python3 because a host venv's interpreter is /usr/bin/python3: with the
 # base matched to the host it is the same minor version, and the venv runs.
+# A C compiler because things compile at run time without saying so: Triton
+# builds a small helper the first time a kernel runs, and pip builds what
+# has no wheel.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
         --no-install-recommends \\
         ca-certificates curl git less procps ripgrep python3 python3-venv \\
+        gcc libc6-dev \\
     && rm -rf /var/lib/apt/lists/*
+
+# What an agent asked for and you approved (`sticky-request --pkg`, C-g G):
+# sticky-chat passes the list when it builds. Keep these lines in a file you
+# have made your own, or approved packages are not installed.
+ARG PACKAGES=""
+RUN if [ -n "$PACKAGES" ]; then apt-get update \\
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
+        --no-install-recommends $PACKAGES \\
+    && rm -rf /var/lib/apt/lists/*; fi
 
 # The agents. They do not update themselves in here (see the end of this
 # file), so the image is the version, and `sticky-chat sandbox --build` is
@@ -767,6 +781,56 @@ def write_dockerfile() -> str:
     return path
 
 
+def packages_file() -> str:
+    return os.path.join(sandbox_dir(), "packages")
+
+
+PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{1,62}")
+
+
+def valid_package(name: str) -> bool:
+    """A Debian package name and nothing else: the list becomes words on a
+    command line run as root while the image is built."""
+    return bool(PACKAGE_NAME.fullmatch(name or ""))
+
+
+def packages() -> list[str]:
+    """What has been approved for the image beyond the recipe, in the order
+    it was. One list per machine, because there is one image: every fenced
+    tab of every project runs in it."""
+    try:
+        with open(packages_file(), encoding="utf-8") as fh:
+            names = fh.read().split()
+    except OSError:
+        return []
+    return list(dict.fromkeys(n for n in names if valid_package(n)))
+
+
+def set_packages(names: list[str]) -> None:
+    os.makedirs(sandbox_dir(), exist_ok=True)
+    keep = list(dict.fromkeys(n for n in names if valid_package(n)))
+    with open(packages_file() + ".new", "w", encoding="utf-8") as fh:
+        fh.write("".join(name + "\n" for name in keep))
+    os.replace(packages_file() + ".new", packages_file())
+
+
+def package_items(asked: list | tuple = ()) -> list[dict]:
+    """The image's extra packages as rows for the checklist: what is in it
+    on request, ticked, and what is asked for now."""
+    def row(group, name, held):
+        return {"group": group, "label": name, "kind": "pkg",
+                "mode": "install", "note": "" if held
+                else "(rebuilds the image, then restarts the tab)",
+                "on": True, "write": False, "held": held, "missing": False}
+
+    have = packages()
+    return ([row("image: installed on request", name, True)
+             for name in have]
+            + [row("image: asked for", name, False)
+               for name in dict.fromkeys(asked)
+               if valid_package(name) and name not in have])
+
+
 def image_built(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli) -> bool:
     """Whether the image is here already, in `cli`'s own store.
 
@@ -846,6 +910,26 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     base = host_base()
     if base:
         command += ["--build-arg", f"BASE={base}"]
+    extra = packages()
+    if extra:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                takes = "ARG PACKAGES" in fh.read()
+        except OSError:
+            takes = False
+        if not takes:
+            # A file you made your own before there was such a list. Said,
+            # not patched: a build that quietly left them out would end in
+            # the same missing program the request was made over.
+            return (f"{path} is your own and has no place for approved "
+                    f"packages ({' '.join(extra)}): add them to its "
+                    f"apt-get line, or add the lines\n"
+                    f'  ARG PACKAGES=""\n'
+                    f'  RUN if [ -n "$PACKAGES" ]; then apt-get update && '
+                    f"apt-get install -y --no-install-recommends $PACKAGES; "
+                    f"fi\nbefore the agents are installed, then "
+                    f"`sticky-chat sandbox --build {cli}`")
+        command += ["--build-arg", f"PACKAGES={' '.join(extra)}"]
     command.append(sandbox_dir())
     try:
         done = subprocess.run(command,
@@ -1611,6 +1695,7 @@ REQUEST_SCRIPT = """\
 #
 #   sticky-request /a /b --write /c --why the dataset and somewhere to save
 #   sticky-request --net pypi.org --repo github.com/owner/name --why to install
+#   sticky-request --pkg cmake --pkg libssl-dev --why to build the extension
 #
 # Every path in one go, because each answer restarts the tab. Paths are
 # read-only until --write, which holds for the paths after it (--read
@@ -1633,6 +1718,8 @@ while [ $# -gt 0 ]; do
 " ;;
     --push-all) shift; list="${list}pushall	$1
 " ;;
+    --pkg) shift; list="${list}pkg	$1
+" ;;
     /*) list="$list$mode	$1
 " ;;
     *) why="$*"; break ;;
@@ -1640,7 +1727,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$list" ]; then
-  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--why reason]" >&2
+  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--why reason]" >&2
   exit 2
 fi
 dir="$HOME/%s"
@@ -1652,7 +1739,8 @@ echo "Asked. Now stop and tell the user: a review has opened in this tab"
 echo "(C-g G reopens it). Allowing a path restarts this tab: the conversation"
 echo "resumes, but everything you started in here - jobs, watchers, scheduled"
 echo "checks - is stopped and has to be started again. Allowing a host or a"
-echo "repository takes effect at once, with no restart."
+echo "repository takes effect at once, with no restart. A package rebuilds"
+echo "the image first, which takes minutes, and then restarts the tab."
 """ % REQUESTS  # noqa: UP031 - a shell script, full of braces
 
 BRIEF_START = "<!-- sticky-chat sandbox: start -->"
@@ -1695,6 +1783,16 @@ A push that would change or delete any other branch, or touch a tag, is
 held, and git prints the command to ask for it (`--push-ref` for that one
 ref, `--push-all` for the repository); push again once it is approved.
 Network approvals take effect at once and restart nothing.
+
+In a container there is no installing system packages yourself: you are not
+root and the container is thrown away at exit. If a program or a library is
+missing (a compiler, cmake, a -dev package), ask for the Debian package by
+name:
+
+    {command} --pkg cmake --pkg libssl-dev --why the reason
+
+If the user allows it the image is rebuilt with it, which takes a few
+minutes, and this tab restarts as for a path.
 {BRIEF_END}
 """
 
@@ -1860,9 +1958,14 @@ def requests_for(home: str, project: str) -> list[dict]:
         if len(rows) < 3 or not (under(rows[0], here)
                                  or under(os.path.realpath(rows[0]), real)):
             continue
-        items, net = [], []
+        items, net, pkgs = [], [], []
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
+            if tab and mode == "pkg":
+                if valid_package(path.strip()) \
+                        and path.strip() not in pkgs:
+                    pkgs.append(path.strip())
+                continue
             if tab and mode in ("net", "repo", "repow", "pushref",
                                 "pushall"):
                 wanted = net_target(mode, path.strip())
@@ -1874,11 +1977,12 @@ def requests_for(home: str, project: str) -> list[dict]:
             if (tab and mode in ("read", "write") and path.startswith("/")
                     and path.isprintable()):
                 items.append((os.path.normpath(path), mode == "write"))
-        if items or net:
+        if items or net or pkgs:
             found.append({"file": os.path.join(folder, name),
                           "why": plain(rows[1].strip()),
                           "items": items[:REQUEST_PATHS],
-                          "net": net[:REQUEST_PATHS]})
+                          "net": net[:REQUEST_PATHS],
+                          "pkgs": pkgs[:REQUEST_PATHS]})
     return found
 
 
@@ -2366,6 +2470,9 @@ def reach(fence: Fence, project: str, agent_name: str) -> list[tuple]:
     for path, write, _ in granted_rows(project):
         rows.append(("folders", path,
                      "read and write" if write else "read only"))
+    if fence.uses_image and packages():
+        rows.append(("image", "with " + ", ".join(packages()),
+                     "installed on request"))
     if fence is BWRAP:
         rows.append(("folders", "/usr, /etc and the system's programs",
                      "read only: this machine's own"))
@@ -2523,8 +2630,27 @@ def gpu_args(fence: Fence) -> list[str]:
         return []
     for path in devices:
         words += ["--device", path]
+    cuda = ""
     for real, name in gpu_libraries():
         words += ["-v", f"{real}:{name}:ro"]
+        if os.path.basename(name).startswith("libcuda.so."):
+            # The name with no number as well, which is what `dlopen` is
+            # given by the programs that do not know the soname.
+            words += ["-v", f"{real}:{name.rpartition('.so.')[0]}.so:ro"]
+            cuda = os.path.dirname(name)
+    if cuda:
+        # The loader finds a library that is in its directory; a program
+        # that asks `ldconfig -p` where it is does not, because the image's
+        # cache was written before the file was mounted and the agent is not
+        # root to write it again. Triton asks that way, and takes this
+        # instead. Seen on saalegge: a kernel's first compile stopped on
+        # "libcuda.so cannot found".
+        words += ["-e", f"TRITON_LIBCUDA_PATH={cuda}"]
+    # A container's /dev/shm is 64 MB, and a PyTorch data loader with
+    # workers passes its batches through it: "bus error", or a worker
+    # killed, a few steps into training. Memory that is only taken when
+    # used.
+    words += ["--shm-size", "8g"]
     smi = shutil.which("nvidia-smi")
     if smi:
         words += ["-v", f"{os.path.realpath(smi)}:/usr/bin/nvidia-smi:ro"]

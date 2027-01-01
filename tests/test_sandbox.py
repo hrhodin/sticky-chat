@@ -3218,7 +3218,10 @@ class TestTheGpuUnderWindows:
         monkeypatch.setattr(box, "cdi_names_gpu", never)
         assert box.gpu_args(box.DOCKER) == [
             "--device", "/dev/nvidia0",
-            "-v", f"{lib}/libcuda.so.595.71.05:{lib}/libcuda.so.1:ro"]
+            "-v", f"{lib}/libcuda.so.595.71.05:{lib}/libcuda.so.1:ro",
+            "-v", f"{lib}/libcuda.so.595.71.05:{lib}/libcuda.so:ro",
+            "-e", f"TRITON_LIBCUDA_PATH={lib}",
+            "--shm-size", "8g"]
         assert box.gpu_args(box.BWRAP) == ["--dev-bind", "/dev/nvidia0",
                                            "/dev/nvidia0"]
         assert box.gpu_route(box.DOCKER) == "devices"
@@ -3397,6 +3400,73 @@ class TestTheJobsOfATab:
         os.makedirs(other)
         box.sign_home(other)
         assert not os.path.exists(os.path.join(other, ".claude"))
+
+    def test_a_package_is_asked_for_by_name_and_only_by_name(
+            self, sticky, box, tmp_path):
+        home, project = str(tmp_path / "home"), str(tmp_path / "proj")
+        os.makedirs(os.path.join(home, box.REQUESTS))
+        os.makedirs(project)
+        with open(os.path.join(home, box.REQUESTS, "1-1"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{project}\nto build it\npkg\tcmake\n"
+                     "pkg\tlibssl-dev\npkg\tcurl; rm -rf /\n"
+                     "pkg\t--allow-unauthenticated\npkg\tcmake\n")
+        (request,) = box.requests_for(home, project)
+        assert request["pkgs"] == ["cmake", "libssl-dev"]
+        assert "--pkg) shift" in box.REQUEST_SCRIPT
+        assert "--pkg cmake" in box.BRIEF
+
+    def test_what_was_approved_is_what_the_build_is_given(
+            self, sticky, box, tmp_path, monkeypatch):
+        box.set_packages(["cmake", "bad name", "cmake", "libssl-dev"])
+        assert box.packages() == ["cmake", "libssl-dev"]
+        rows = box.package_items(["cmake", "ninja-build"])
+        assert [(r["group"], r["label"], r["held"]) for r in rows] == [
+            ("image: installed on request", "cmake", True),
+            ("image: installed on request", "libssl-dev", True),
+            ("image: asked for", "ninja-build", False)]
+        ran = []
+        monkeypatch.setattr(box, "host_base", lambda: "")
+        monkeypatch.setattr(
+            box.subprocess, "run", lambda command, **kw: ran.append(command)
+            or argparse.Namespace(returncode=0, stderr=""))
+        assert box.build_image(cli="podman") == ""
+        assert "PACKAGES=cmake libssl-dev" in ran[0]
+        assert "gcc libc6-dev" in box.DOCKERFILE
+        # A recipe you made your own before there was a list is not built
+        # without them and not edited: it is said.
+        with open(box.dockerfile_path(), "w", encoding="utf-8") as fh:
+            fh.write("FROM debian\n")
+        problem = box.build_image(cli="podman")
+        assert "cmake libssl-dev" in problem and "ARG PACKAGES" in problem
+        assert len(ran) == 1
+
+    def test_ticking_a_package_is_noted_for_the_build(self, sticky, box):
+        items = box.package_items(["ninja-build", "cmake"])
+        done = sticky.commands.apply_items("/proj", items, {1})
+        assert done["packages"] == ["ninja-build"]
+        assert done["refused"] == ["cmake"]
+        box.set_packages(["gdb"])
+        items = box.package_items()
+        done = sticky.commands.apply_items("/proj", items, set())
+        assert done["packages_removed"] == ["gdb"]
+        text = sticky.commands.outcome_text(
+            {**done, "packages": ["cmake"]}, True)
+        assert "Installed in the image: cmake." in text
+        assert "Removed from the image: gdb." in text
+
+    def test_the_card_comes_with_what_finds_it(
+            self, sticky, box, tmp_path, monkeypatch):
+        lib = "/usr/lib/x86_64-linux-gnu"
+        monkeypatch.setattr(box, "gpu_devices", lambda: ["/dev/nvidia0"])
+        monkeypatch.setattr(box, "gpu_libraries", lambda: [
+            (f"{lib}/libcuda.so.595.71", f"{lib}/libcuda.so.1")])
+        monkeypatch.setattr(box.shutil, "which", lambda name: None)
+        words = box.gpu_args(box.PODMAN)
+        assert f"{lib}/libcuda.so.595.71:{lib}/libcuda.so.1:ro" in words
+        assert f"{lib}/libcuda.so.595.71:{lib}/libcuda.so:ro" in words
+        assert f"TRITON_LIBCUDA_PATH={lib}" in words
+        assert words[-2:] == ["--shm-size", "8g"]
 
     def test_the_keys_ask_first(self):
         from sticky_chat import config

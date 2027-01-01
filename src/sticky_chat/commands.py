@@ -84,6 +84,8 @@ from .sandbox import (
     net_of,
     net_on,
     one_uid,
+    package_items,
+    packages,
     reach,
     refence,
     rejoin,
@@ -94,6 +96,7 @@ from .sandbox import (
     runs_in_image,
     set_attribution,
     set_net,
+    set_packages,
     settle,
     split_command,
     stop_gates,
@@ -3663,9 +3666,20 @@ def apply_items(project: str, items: list[dict], checked: set,
     they change nothing a restart is needed for.
     """
     done = {"granted": [], "withdrawn": [], "refused": [], "problem": "",
-            "net": [], "net_withdrawn": []}
+            "net": [], "net_withdrawn": [], "packages": [],
+            "packages_removed": []}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
+        if item.get("kind") == "pkg":
+            # Only noted here: the image is built by whoever asked, who has
+            # somewhere to show a build that takes minutes.
+            if ticked and not item["held"]:
+                done["packages"].append(item["label"])
+            elif item["held"] and not ticked:
+                done["packages_removed"].append(item["label"])
+            elif not ticked:
+                done["refused"].append(item["label"])
+            continue
         if item.get("kind") in ("host", "repo", "ref", "all"):
             # The gate reads its list again by itself: nothing restarts.
             what = apply_net(net, item, ticked, read_only) if net else ""
@@ -3720,6 +3734,12 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
     if done.get("net_withdrawn"):
         parts.append("Network access was withdrawn from: "
                      + some(done["net_withdrawn"]) + ".")
+    if done.get("packages"):
+        parts.append("Installed in the image: "
+                     + some(done["packages"]) + ".")
+    if done.get("packages_removed"):
+        parts.append("Removed from the image: "
+                     + some(done["packages_removed"]) + ".")
     if done["refused"]:
         parts.append("Not approved: " + some(done["refused"]) + ".")
     if linked_left:
@@ -3845,10 +3865,33 @@ def cmd_grant(args) -> int:
         if done["problem"]:
             say(done["problem"])
             return 1
+        rebuilt = bool(done["packages"] or done["packages_removed"])
+        if rebuilt:
+            # The list first, because the build reads it; put back if the
+            # build fails, so that a name apt does not know is not tried
+            # again by every build after this one.
+            before = packages()
+            set_packages([name for name in before
+                          if name not in done["packages_removed"]]
+                         + done["packages"])
+            cli = fence_named(fence).cli
+            print(f"\n  building the image for {cli} with: "
+                  f"{' '.join(packages()) or 'no extra packages'}\n  "
+                  f"this takes a few minutes, and the tab restarts after "
+                  f"it\n", flush=True)
+            problem = build_image(DEFAULT_IMAGE, cli, quiet=bool(approve))
+            if problem:
+                set_packages(before)
+                print(f"\n  {problem}\n")
+                say("the image was not rebuilt, and nothing changed: "
+                    + problem.splitlines()[0])
+                if not approve:
+                    prompt_line("  Enter closes this> ", "")
+                return 1
         for request in waiting:
             settle(request)
-        changed = bool(done["granted"] or done["withdrawn"])
-        told = bool(waiting or done["withdrawn"])
+        changed = bool(done["granted"] or done["withdrawn"] or rebuilt)
+        told = bool(waiting or done["withdrawn"] or rebuilt)
         if not changed:
             say("network: " + ", ".join(
                 [*done["net"], *(f"{label} withdrawn"
@@ -3868,6 +3911,11 @@ def cmd_grant(args) -> int:
                 for path, write in done["granted"]))
         if done["withdrawn"]:
             parts.append("taken back: " + ", ".join(done["withdrawn"]))
+        if done["packages"]:
+            parts.append("the image now has " + ", ".join(done["packages"]))
+        if done["packages_removed"]:
+            parts.append("the image no longer has "
+                         + ", ".join(done["packages_removed"]))
         return restart("; ".join(parts),
                        outcome_text(done, True, linked_left)
                        if told and fenced else "")
@@ -3882,6 +3930,26 @@ def cmd_grant(args) -> int:
         wanted = list(dict.fromkeys(
             target for request in waiting
             for target in request.get("net", [])))
+        boxed = fenced and fence_named(fence).uses_image
+        asked_pkgs = list(dict.fromkeys(
+            name for request in waiting
+            for name in request.get("pkgs", [])))
+        if boxed:
+            items += package_items(asked_pkgs)
+        elif asked_pkgs:
+            # A namespace runs this machine's own programs, and a tab on
+            # the host is the host: there is no image to add anything to.
+            say("packages asked for (" + ", ".join(asked_pkgs) + ") are "
+                "this machine's own in this tab: install them yourself")
+            if not items and not wanted:
+                for request in waiting:
+                    settle(request)
+                if tm and pane:
+                    prefill(tm, pane, "sticky: this tab runs this machine's "
+                            "own programs, so there is no image to add "
+                            + ", ".join(asked_pkgs) + " to. The user has "
+                            "to install it on the machine.", 0)
+                return 0
         if gate:
             items += net_items(gate, wanted)
         elif wanted and not items:
@@ -3929,6 +3997,9 @@ def cmd_grant(args) -> int:
                 "it is stopped: running jobs, watchers, scheduled checks."
                 + running
                 + (" Network rows take effect at once." if gate else "")
+                + (" A package rebuilds the image first, for every fenced "
+                   "tab on this machine, which takes a few minutes."
+                   if any(i.get("kind") == "pkg" for i in items) else "")
                 if fenced else "",
                 "A change to paths restarts this tab and stops what the "
                 "agent started in it." + running if fenced else "",
