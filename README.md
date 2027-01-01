@@ -297,6 +297,13 @@ the images in a directory you name on a local disk with room, and the next
 build fills it; the old store is left for you to delete once no tab runs
 from it. The build's scratch files go beside the store, not in `/var/tmp`.
 
+What the last build printed is kept whole in
+`~/.sticky/sandbox/build.log`, since the pane it ran in closes. A package
+counts as installed only when the image itself says it holds it: one that
+was approved and never built - the build failed, the pane was closed, the
+store moved - is shown as approved and not in the image yet, with the
+build offered again.
+
 Most of this happens by itself. Before a build sticky deletes the images
 its earlier builds replaced (only those, by id) and the scratch a dead
 build left; and when the store's disk has under 6 GB free it says so

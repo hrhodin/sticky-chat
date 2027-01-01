@@ -64,6 +64,17 @@ def box(sticky, monkeypatch):
         found.real_sweep_images = found.sweep_images
         found.real_image_id = found.image_id
     monkeypatch.setattr(found, "sweep_images", lambda cli, also="": None)
+    if not hasattr(found, "real_run_logged"):
+        found.real_run_logged = found.run_logged
+
+    def stand_in(command, env, quiet):
+        """The build as the tests stand in for it: one call to `run`."""
+        done = found.subprocess.run(command, capture_output=quiet,
+                                    text=True, timeout=3600, env=env)
+        return done.returncode, (getattr(done, "stderr", "") or ""
+                                 ).strip().splitlines()[-5:]
+
+    monkeypatch.setattr(found, "run_logged", stand_in)
     monkeypatch.setattr(found, "image_id", lambda image, cli: "")
     return found
 
@@ -3563,11 +3574,52 @@ class TestTheJobsOfATab:
         said = commands.make_room(box.PODMAN, can_ask=False)
         assert "2.0 GB free" in said
         assert "/big/me/containers (600 GB free)" in said
+        # A path of your own is taken when a build could use it.
+        monkeypatch.setattr(commands, "filesystem_of", lambda path: "nfs4")
+        assert "network filesystem" in commands.store_unfit("/net/x")
+        monkeypatch.setattr(commands, "filesystem_of", lambda path: "ext4")
+        monkeypatch.setattr(commands.shutil, "disk_usage",
+                            lambda path: argparse.Namespace(free=10 ** 9))
+        assert "too little" in commands.store_unfit(str(tmp_path / "new"))
+        monkeypatch.setattr(commands.shutil, "disk_usage",
+                            lambda path: argparse.Namespace(free=10 ** 12))
+        assert commands.store_unfit(str(tmp_path / "new" / "deeper")) == ""
         # With room, nothing is said and nothing is asked.
         monkeypatch.setattr(commands, "store_room",
                             lambda fence: (old, 50 * 1024 ** 3))
         assert commands.make_room(box.PODMAN, can_ask=False) == ""
         assert commands.make_room(box.DOCKER, can_ask=False) == ""
+
+    def test_what_a_build_said_is_kept(self, sticky, box):
+        code, tail = box.real_run_logged(
+            ["sh", "-c", "echo step 1; echo no space left >&2; exit 3"],
+            None, True)
+        assert code == 3 and tail[-1] == "no space left"
+        with open(box.build_log(), encoding="utf-8") as fh:
+            text = fh.read()
+        assert "step 1\n" in text and "no space left" in text
+        assert text.rstrip().endswith("failed (3)")
+
+    def test_approved_is_not_installed_until_an_image_holds_it(
+            self, sticky, box, monkeypatch):
+        box.set_packages(["cmake", "gdb"])
+        rows = box.package_items([], False, installed=["cmake"])
+        assert [(r["group"], r["label"]) for r in rows] == [
+            ("image: installed on request", "cmake"),
+            ("image: approved, not in the image yet", "gdb"),
+            ("image: asked for", "build the image again")]
+        # Where the image cannot say, the list is believed and no build
+        # is offered.
+        assert [r["group"] for r in box.package_items()] == [
+            "image: installed on request"] * 2
+        # And a build that fails leaves the list as it was.
+        monkeypatch.setattr(box, "host_base", lambda: "")
+        monkeypatch.setattr(
+            box.subprocess, "run", lambda command, **kw:
+            argparse.Namespace(returncode=1, stderr="no space left"))
+        assert "build failed" in box.build_image(
+            cli="podman", quiet=True, extra=["cmake", "gdb", "ninja-build"])
+        assert box.packages() == ["cmake", "gdb"]
 
     def test_ticking_a_package_is_noted_for_the_build(self, sticky, box):
         items = box.package_items(["ninja-build", "cmake"])

@@ -83,6 +83,7 @@ from .sandbox import (
     home_of,
     image_built,
     inner_command,
+    installed_packages,
     linked_places,
     make_home,
     move_store,
@@ -2590,6 +2591,42 @@ def mark_fenced(tm: Tmux, pane: str, command: str) -> None:
           "1" if home else "")
 
 
+def typed_store() -> str:
+    """A directory somebody types for the images, or "" if they gave up.
+    Asked again with the reason when it is one a build cannot use."""
+    while True:
+        outcome, typed = prompt_line("  keep them in> ", "",
+                                     complete=complete_path)
+        if outcome != "save" or not typed.strip():
+            return ""
+        target = os.path.abspath(os.path.expanduser(typed.strip()))
+        why = store_unfit(target)
+        if not why:
+            return target
+        print(f"  {why}")
+
+
+def store_unfit(target: str) -> str:
+    """Why images cannot be kept in `target`, or "" if they can."""
+    at = target
+    while at != "/" and not os.path.exists(at):
+        at = os.path.dirname(at)
+    kind = filesystem_of(at)
+    if kind in NETWORK_FS:
+        return (f"{target} is on a network filesystem ({kind}), where "
+                f"builds fail")
+    if not os.path.isdir(at) or not os.access(at, os.W_OK | os.X_OK):
+        return f"{at} is not a directory you can write to"
+    try:
+        free = shutil.disk_usage(at).free
+    except OSError as exc:
+        return str(exc)
+    if free < BUILD_ROOM:
+        return (f"{target} is on a disk with {free / 1024 ** 3:.1f} GB "
+                f"free: too little to build in")
+    return ""
+
+
 def make_room(fence, can_ask: bool = True) -> str:
     """Before a build: if the disk the images are on is nearly full, offer
     this machine's other disks for them. What stands in the way, or "".
@@ -2619,12 +2656,18 @@ def make_room(fence, can_ask: bool = True) -> str:
     shown = others[:5]
     for n, (path, room) in enumerate(shown, 1):
         print(f"    {n}  {path}  {DIM}{room / 1024 ** 3:.0f} GB free{RESET}")
+    print("    p  a path you type")
     print("    n  leave them, and do not build\n")
     answer = ask("  which", "/".join(
-        [*(str(n) for n in range(1, len(shown) + 1)), "n"]))
-    if not answer.isdigit() or not 1 <= int(answer) <= len(shown):
+        [*(str(n) for n in range(1, len(shown) + 1)), "p", "n"]))
+    if answer == "p":
+        target = typed_store()
+        if not target:
+            return f"{nearly}; nothing was built"
+    elif answer.isdigit() and 1 <= int(answer) <= len(shown):
+        target = shown[int(answer) - 1][0]
+    else:
         return f"{nearly}; nothing was built"
-    target = shown[int(answer) - 1][0]
     problem = move_store(fence, target)
     if problem:
         return problem
@@ -3948,20 +3991,23 @@ def cmd_grant(args) -> int:
             # The list first, because the build reads it; put back if the
             # build fails, so that a name apt does not know is not tried
             # again by every build after this one.
-            before = packages()
-            set_packages([name for name in before
-                          if name not in done["packages_removed"]]
-                         + done["packages"])
+            # Written down only once an image holds them: a build that
+            # fails, or a pane closed while it runs, leaves the list as it
+            # was and the request still waiting.
+            wanted = [name for name in packages()
+                      if name not in done["packages_removed"]] \
+                + done["packages"]
             cli = fence_named(fence).cli
             print(f"\n  building the image for {cli} with: "
-                  f"{' '.join(packages()) or 'no extra packages'}\n  "
+                  f"{' '.join(wanted) or 'no extra packages'}\n  "
                   f"this takes a few minutes, and the tab restarts after "
                   f"it\n", flush=True)
             problem = (make_room(fence_named(fence), not approve)
                        or build_image(DEFAULT_IMAGE, cli,
-                                      quiet=bool(approve)))
+                                      quiet=bool(approve), extra=wanted))
+            if not problem:
+                set_packages(wanted)
             if problem:
-                set_packages(before)
                 print(f"\n  {problem}\n")
                 say("the image was not rebuilt, and nothing changed: "
                     + problem.splitlines()[0])
@@ -4026,8 +4072,10 @@ def cmd_grant(args) -> int:
                           if request.get("shm")), "")
         if boxed:
             items += shm_items(asked_shm)
-            items += package_items(asked_pkgs, any(
-                request.get("rebuild") for request in waiting))
+            items += package_items(
+                asked_pkgs,
+                any(request.get("rebuild") for request in waiting),
+                installed_packages(DEFAULT_IMAGE, fence_named(fence).cli))
         elif asked_pkgs:
             # A namespace runs this machine's own programs, and a tab on
             # the host is the host: there is no image to add anything to.
@@ -4217,10 +4265,9 @@ def cmd_sandbox(args) -> int:
             if not fence or not fence.keep_id:
                 die("only a rootless engine's store is moved: podman")
             target = os.path.abspath(os.path.expanduser(args.fix))
-            kind = filesystem_of(os.path.dirname(target) or "/")
-            if kind in NETWORK_FS:
-                die(f"{target} is on a network filesystem ({kind}), where "
-                    f"builds fail")
+            why = store_unfit(target)
+            if why:
+                die(why)
             old, _ = store_place(fence)
             problem = move_store(fence, target)
             if problem:

@@ -247,6 +247,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
 # sticky-chat passes the list when it builds. Keep these lines in a file you
 # have made your own, or approved packages are not installed.
 ARG PACKAGES=""
+LABEL sticky-chat.packages="$PACKAGES"
 RUN if [ -n "$PACKAGES" ]; then apt-get update \\
     && DEBIAN_FRONTEND=noninteractive apt-get install -y \\
         --no-install-recommends $PACKAGES \\
@@ -886,8 +887,8 @@ def set_packages(names: list[str]) -> None:
     os.replace(packages_file() + ".new", packages_file())
 
 
-def package_items(asked: list | tuple = (),
-                  rebuild: bool = False) -> list[dict]:
+def package_items(asked: list | tuple = (), rebuild: bool = False,
+                  installed: list | None = None) -> list[dict]:
     """The image's extra packages as rows for the checklist: what is in it
     on request, ticked, and what is asked for now - which may be only that
     it is built again, to have what a newer recipe or a newer agent has."""
@@ -898,8 +899,15 @@ def package_items(asked: list | tuple = (),
                 "on": True, "write": False, "held": held, "missing": False}
 
     have = packages()
-    return ([row("image: installed on request", name, True)
-             for name in have]
+    # Approved and in the image are two things, and the image is the one
+    # that is asked: a build that failed, or a store that moved, leaves a
+    # list that is ahead of it - and then the build is what is owed.
+    owed = [] if installed is None else [
+        name for name in have if name not in installed]
+    rebuild = rebuild or bool(owed)
+    return ([row("image: approved, not in the image yet"
+                 if name in owed else "image: installed on request",
+                 name, True) for name in have]
             + [row("image: asked for", name, False)
                for name in dict.fromkeys(asked)
                if valid_package(name) and name not in have]
@@ -963,8 +971,69 @@ def host_base(release: str = "/etc/os-release") -> str:
     return ""
 
 
+def build_log() -> str:
+    return os.path.join(sandbox_dir(), "build.log")
+
+
+def run_logged(command: list[str], env: dict | None, quiet: bool):
+    """Run a build with everything it prints kept in `build_log` - the last
+    build's, whole - and shown as it comes unless `quiet`. The return code,
+    and the last lines for a caller that showed none.
+
+    Kept because a build is watched in a pane that closes: what it said
+    when it failed was gone with the pane, and "it did not build" had
+    nothing to be checked against.
+    """
+    tail: list[str] = []
+    os.makedirs(sandbox_dir(), exist_ok=True)
+    with open(build_log(), "w", encoding="utf-8") as log:
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  "
+                  f"{' '.join(shell_quote(w) for w in command)}\n")
+        log.flush()
+        with subprocess.Popen(command, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True,
+                              errors="replace", env=env) as job:
+            for line in job.stdout:
+                log.write(line)
+                log.flush()
+                tail = [*tail, line.rstrip("\n")][-5:]
+                if not quiet:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+            code = job.wait()
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  "
+                  f"{'built' if not code else f'failed ({code})'}\n")
+    return code, tail
+
+
+def installed_packages(image: str = DEFAULT_IMAGE,
+                       cli: str = DOCKER.cli) -> list[str] | None:
+    """The requested packages this engine's image really has, read off the
+    image; None where it does not say - a recipe of your own without the
+    label - and the list on disk has to be believed."""
+    try:
+        with open(dockerfile_path(), encoding="utf-8") as fh:
+            says = "sticky-chat.packages" in fh.read()
+    except OSError:
+        says = "sticky-chat.packages" in DOCKERFILE
+    if not says:
+        return None
+    try:
+        done = subprocess.run(
+            [cli, "image", "inspect", "--format",
+             '{{index .Config.Labels "sticky-chat.packages"}}', image],
+            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode:
+        return []                       # no such image: nothing is in it
+    last = ((done.stdout or "").strip().splitlines()[-1:] or [""])[0]
+    return [name for name in last.split() if valid_package(name)]
+
+
 def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
-                quiet: bool = False) -> str:
+                quiet: bool = False,
+                extra: list[str] | None = None) -> str:
     """Build the image the tabs run in. Empty string when it worked.
 
     Output goes where the caller's does, because the first build takes
@@ -986,7 +1055,10 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     base = host_base()
     if base:
         command += ["--build-arg", f"BASE={base}"]
-    extra = packages()
+    # The list as it would be, where the caller has one: it is written
+    # down only once an image holds it.
+    extra = packages() if extra is None else [
+        name for name in dict.fromkeys(extra) if valid_package(name)]
     if extra:
         try:
             with open(path, encoding="utf-8") as fh:
@@ -1013,25 +1085,25 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     scratch = build_scratch(fence) if fence else ""
     env = {**os.environ, "TMPDIR": scratch} if scratch else None
     try:
-        done = subprocess.run(command,
-                              capture_output=quiet,
-                              text=True, timeout=3600, env=env)
+        code, last = run_logged(command, env, quiet)
     except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)
     finally:
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
-    if done.returncode:
-        tail = (done.stderr or "").strip().splitlines()[-5:] if quiet else []
+    if code:
+        tail = last if quiet else []
         full = disk_full(fence) if fence else ""
         if full:
-            return "\n".join([f"{cli} build failed", *tail, full])
+            return "\n".join([f"{cli} build failed", *tail, full,
+                              f"all of it is in {build_log()}"])
         # Where to fix it and how to try again, because a build that failed
         # halfway is a file to edit rather than a mess to clean: what the
         # engine kept is the base image it pulled and the layers it got
         # through, and the next build reuses both. The file is named here so
         # that it does not have to be found.
         return "\n".join([f"{cli} build failed", *tail,
+                           f"all of it is in {build_log()}",
                            f"edit {path}, then `sticky-chat sandbox --build "
                            f"{cli}` to try again"])
     if before and image_id(image, cli) not in ("", before):
