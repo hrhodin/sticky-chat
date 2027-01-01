@@ -2774,8 +2774,9 @@ def offer_store_fix(fence, asked: bool = False) -> str:
         print(f"  {problem}" if problem else
               f"  {DIM}Set {fence.cli} up for this machine, where your "
               f"account has one user id: every file in the box is yours, "
-              f"and the agent is root inside it and you outside. Written "
-              f"to {conf}.{RESET}\n", flush=True)
+              f"and the agent is root inside it (but gets no extra "
+              f"rights outside the box). Written to {conf}.{RESET}\n",
+              flush=True)
         return problem
     if not asked:
         # Said as what it means for you, not as what the engine lacks: the
