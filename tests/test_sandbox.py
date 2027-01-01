@@ -51,9 +51,16 @@ def state_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def box(sticky):
-    return sticky.sandbox if hasattr(sticky, "sandbox") else __import__(
+def box(sticky, monkeypatch):
+    found = sticky.sandbox if hasattr(sticky, "sandbox") else __import__(
         "sticky_chat.sandbox", fromlist=["sandbox"])
+    # A build in a test is a stand-in for the engine, and is not to go
+    # asking the real one where its store is. The test of this says so.
+    if not hasattr(found, "real_build_scratch"):
+        found.real_build_scratch = found.build_scratch
+    monkeypatch.setattr(found, "build_scratch", lambda fence: "")
+    monkeypatch.setattr(found, "disk_full", lambda fence: "")
+    return found
 
 
 def wrapped(box, sticky, command="claude --dangerously-skip-permissions",
@@ -3456,6 +3463,33 @@ class TestTheJobsOfATab:
         assert "built again" in sticky.commands.outcome_text(done, True)
         done = sticky.commands.apply_items("/proj", [row], set())
         assert not done["rebuild"] and done["refused"]
+
+    def test_a_rootless_build_keeps_its_scratch_beside_the_store(
+            self, sticky, box, tmp_path, monkeypatch):
+        store = str(tmp_path / "me-containers")
+        monkeypatch.setattr(box.sys, "platform", "linux")
+        monkeypatch.delenv("TMPDIR", raising=False)
+        monkeypatch.setattr(box, "store_place", lambda fence: (store, ""))
+        monkeypatch.setattr(box, "filesystem_of", lambda path: "ext4")
+        assert box.real_build_scratch(box.PODMAN) == store + "-tmp"
+        assert os.path.isdir(store + "-tmp")
+        seen = {}
+        monkeypatch.setattr(box, "build_scratch", box.real_build_scratch)
+        monkeypatch.setattr(box, "host_base", lambda: "")
+        monkeypatch.setattr(
+            box.subprocess, "run", lambda command, **kw: seen.update(kw)
+            or argparse.Namespace(returncode=0, stderr=""))
+        assert box.build_image(cli="podman") == ""
+        assert seen["env"]["TMPDIR"] == store + "-tmp"
+        assert not os.path.exists(store + "-tmp")     # cleared afterwards
+        # Not for docker, whose daemon has its own; not onto a network
+        # drive; and not over a TMPDIR you set yourself.
+        assert box.real_build_scratch(box.DOCKER) == ""
+        monkeypatch.setattr(box, "filesystem_of", lambda path: "ceph")
+        assert box.real_build_scratch(box.PODMAN) == ""
+        monkeypatch.setattr(box, "filesystem_of", lambda path: "ext4")
+        monkeypatch.setenv("TMPDIR", "/somewhere")
+        assert box.real_build_scratch(box.PODMAN) == ""
 
     def test_ticking_a_package_is_noted_for_the_build(self, sticky, box):
         items = box.package_items(["ninja-build", "cmake"])

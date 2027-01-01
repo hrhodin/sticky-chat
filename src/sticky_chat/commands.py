@@ -56,6 +56,7 @@ from .sandbox import (
     DEFAULT_IMAGE,
     FENCE_NOTES,
     FENCES,
+    NETWORK_FS,
     OFF,
     agent_home,
     apply_net,
@@ -71,6 +72,7 @@ from .sandbox import (
     fence_choices,
     fence_named,
     fenced_by,
+    filesystem_of,
     gpu_note,
     grant,
     granted,
@@ -105,6 +107,7 @@ from .sandbox import (
     stop_gates,
     store_notes,
     store_on_network,
+    store_place,
     store_target,
     suggested_fence,
     try_out,
@@ -4155,6 +4158,30 @@ def cmd_sandbox(args) -> int:
         return 0
     if getattr(args, "fix", False):
         fence = engine_named("")
+        if isinstance(args.fix, str):
+            # Somewhere you named: the disk the store is on is full, or the
+            # one sticky would pick is. Nothing is copied - the next build
+            # fills the new store, and the old one is yours to delete.
+            if not fence or not fence.keep_id:
+                die("only a rootless engine's store is moved: podman")
+            target = os.path.abspath(os.path.expanduser(args.fix))
+            kind = filesystem_of(os.path.dirname(target) or "/")
+            if kind in NETWORK_FS:
+                die(f"{target} is on a network filesystem ({kind}), where "
+                    f"builds fail")
+            old, _ = store_place(fence)
+            problem = move_store(fence, target)
+            if problem:
+                die(problem)
+            print(f"sticky: {fence.cli} now keeps its images in {target}. "
+                  f"Build there with `sticky-chat sandbox --build "
+                  f"{fence.name}`; a running tab stays on its old image "
+                  f"until it restarts."
+                  + (f" The old store, {old}, is not deleted: remove it "
+                     f"once no tab runs from it." if old and
+                     os.path.realpath(old) != os.path.realpath(target)
+                     else ""))
+            return 0
         problem = offer_store_fix(fence, asked=True)
         if problem:
             die(problem)

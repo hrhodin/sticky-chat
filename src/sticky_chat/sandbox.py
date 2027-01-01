@@ -1007,14 +1007,23 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
                     f"`sticky-chat sandbox --build {cli}`")
         command += ["--build-arg", f"PACKAGES={' '.join(extra)}"]
     command.append(sandbox_dir())
+    fence = engine_named(cli)
+    scratch = build_scratch(fence) if fence else ""
+    env = {**os.environ, "TMPDIR": scratch} if scratch else None
     try:
         done = subprocess.run(command,
                               capture_output=quiet,
-                              text=True, timeout=3600)
+                              text=True, timeout=3600, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
     if done.returncode:
         tail = (done.stderr or "").strip().splitlines()[-5:] if quiet else []
+        full = disk_full(fence) if fence else ""
+        if full:
+            return "\n".join([f"{cli} build failed", *tail, full])
         # Where to fix it and how to try again, because a build that failed
         # halfway is a file to edit rather than a mess to clean: what the
         # engine kept is the base image it pulled and the layers it got
@@ -1024,6 +1033,47 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
                            f"edit {path}, then `sticky-chat sandbox --build "
                            f"{cli}` to try again"])
     return ""
+
+
+def build_scratch(fence: Fence) -> str:
+    """A directory for a rootless build's scratch files, or "" to leave
+    the engine to its own.
+
+    It writes each finished layer to a file before it is stored, in
+    /var/tmp unless told otherwise - which on a shared machine is the
+    system's disk, small and full of other people's things, however much
+    room the store itself has. Beside the store instead: that is the disk
+    the layers are going to anyway. A TMPDIR of your own is left alone.
+    """
+    if not fence.keep_id or sys.platform != "linux" \
+            or os.environ.get("TMPDIR"):
+        return ""
+    root, _ = store_place(fence)
+    if not root or filesystem_of(root) in NETWORK_FS:
+        return ""
+    scratch = root.rstrip("/") + "-tmp"
+    try:
+        os.makedirs(scratch, mode=0o700, exist_ok=True)
+    except OSError:
+        return ""
+    return scratch
+
+
+def disk_full(fence: Fence) -> str:
+    """What to do about a build that ran out of room, or "" if the store's
+    disk has some. Asked after a failure, because the engine's own words
+    for it are forty lines down and name a scratch file."""
+    root, _ = store_place(fence) if fence.keep_id else ("", "")
+    try:
+        free = shutil.disk_usage(root).free if root else None
+    except OSError:
+        free = None
+    if free is None or free > 4 * 1024 ** 3:
+        return ""
+    return (f"the disk its images are kept on is nearly full "
+            f"({free / 1024 ** 3:.1f} GB free at {root}): name a directory "
+            f"on a local disk with room, `sticky-chat sandbox --fix DIR`, "
+            f"and build again")
 
 
 def ensure_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
@@ -3076,7 +3126,7 @@ def store_target() -> str:
         try:
             if (os.path.isdir(home) and os.access(home, os.W_OK)
                     and filesystem_of(home) not in NETWORK_FS
-                    and shutil.disk_usage(home).free > 3 * 1024 ** 3):
+                    and shutil.disk_usage(home).free > 8 * 1024 ** 3):
                 return os.path.join(home, name)
         except OSError:
             continue
@@ -3101,8 +3151,9 @@ def move_store(fence: Fence, target: str = "") -> str:
         return f"{fence.cli} would not say where its store is"
     target = target or store_target()
     if not target:
-        return ("no local disk with 3 GB free was found in "
-                + " or ".join(STORE_HOMES))
+        return ("no local disk with 8 GB free was found in "
+                + " or ".join(STORE_HOMES)
+                + ": name one with `sticky-chat sandbox --fix DIR`")
     text = f'[storage]\ndriver = "overlay"\ngraphroot = "{target}"\n'
     if one_uid(fence.cli):
         text += '[storage.options.overlay]\nignore_chown_errors = "true"\n'

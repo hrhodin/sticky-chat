@@ -287,6 +287,16 @@ ends a training run in "bus error". An agent that needs more asks with
 back). It is a ceiling for every container tab on the machine, not memory
 set aside.
 
+### A build that runs out of disk
+
+Rootless podman keeps its images where its storage file says, and sticky
+moves that off a network home to `/var/tmp` when it has to. On a shared
+machine that is the system's disk and may be nearly full: the build then
+ends in "no space left on device". `sticky-chat sandbox --fix DIR` keeps
+the images in a directory you name on a local disk with room, and the next
+build fills it; the old store is left for you to delete once no tab runs
+from it. The build's scratch files go beside the store, not in `/var/tmp`.
+
 ### What commits are signed with
 
 Claude Code ends the commits it writes with `Co-Authored-By: Claude …`,

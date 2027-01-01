@@ -400,9 +400,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "with, in place of Co-Authored-By (which lists "
                         "Claude as a co-author): your wording, `off` for "
                         "none, `default` for Claude Code's own")
-    p.add_argument("--fix", action="store_true",
+    p.add_argument("--fix", metavar="DIR", nargs="?", const=True,
                    help="move a rootless engine's image store off a "
-                        "network filesystem, where builds fail")
+                        "network filesystem, where builds fail; with a "
+                        "directory, move it there - for a store on a disk "
+                        "that is full")
     p.add_argument("--set", metavar="HOW",
                    help=f"what new tabs default to: {fence_choices()}")
     p.add_argument("--sandbox-image", metavar="IMAGE",
