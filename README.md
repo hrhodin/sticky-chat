@@ -289,10 +289,11 @@ needs more asks for Debian packages by name, the way it asks for a path:
 `C-g G` review as rows of their own; ticked and applied, the image is
 rebuilt with them (a few minutes, shown in the pane) and the tab restarts.
 The list is one per machine, in `~/.sticky/sandbox/packages`, because
-there is one image; unticking a row there takes the package out again. `sticky-request --rebuild`
+every project runs in one image, the shared environment image, until it
+is given one of its own (below); unticking a row there takes the package out again. `sticky-request --rebuild`
 asks for the build alone, for what a newer sticky-chat puts in the image.
 You can have it without being asked too: the review always has a row
-"build the image again", which `b` ticks and unticks; it is ticked by
+"build the shared environment image again", which `b` ticks and unticks; it is ticked by
 itself when a package is added or taken out, or when one that was approved
 is not in the image. While the image builds, the review window stays open
 though you click elsewhere, so a stray click does not stop the build. A
@@ -308,6 +309,51 @@ ends a training run in "bus error". An agent that needs more asks with
 `sticky-chat sandbox --shm SIZE` sets it yourself (`default` takes it
 back). It is a ceiling for every container tab on the machine, not memory
 set aside.
+
+#### A project-specific environment image
+
+Every project runs in the shared environment image, and a package one
+project asks for rebuilds it for all of them. A project can be branched
+off onto a project-specific environment image instead: in the `C-g G`
+review of a container tab, tick the row "give this project a
+project-specific environment image" (`o`, or its number) and apply. The
+agent can ask for it as well, with `sticky-request --own-image`, alone or
+together with `--pkg`.
+
+The project's image is independent of the shared one, not a layer on it.
+It has its own tag (`sticky-agent-<hash of the project's path>:latest`),
+and its own Dockerfile and package list in
+`~/.sticky/sandbox/projects/<hash>/`. It starts as what the shared
+environment image is at that moment: the Dockerfile and the list are
+copied, and where the shared image is built and holds what its list says,
+the first project image is that image under a second name, with nothing
+built. From then on the two change apart. Packages and "build the
+project-specific environment image again" in that project build only its
+image, from its Dockerfile, which is yours to edit and is not replaced by
+a newer sticky-chat; a build of the shared environment image changes
+neither the project's image nor its list.
+
+Once a project is branched off, every fenced tab for it uses its image:
+new tabs, `C-g B`, restarts after a grant, and `resume`. An image named
+with `--sandbox-image` still wins. Branching restarts only the tab you
+are in; other tabs of the project pick the image up when they next
+restart. The list shown before a tab moves into a box names the image
+when it is a project-specific one, and `sticky-chat sandbox` lists the
+projects that have one.
+
+The review of a branched project has a row "back to the shared
+environment image" (`s`) instead, and only then. It restarts the tab on
+the shared image; package rows ticked in the same answer are not applied.
+Nothing is deleted by switching back: the project's image, Dockerfile and
+list are kept, because another tab may still be running in that image,
+and branching again gives the project the one it had rather than a new
+copy. To be rid of it for good, once no tab runs in it:
+`podman rmi sticky-agent-<hash>:latest` (or `docker rmi`) and delete
+`~/.sticky/sandbox/projects/<hash>/`; the next branch then starts from
+the shared environment image again. Each engine keeps its own store, so
+an image built for podman is built again the first time a docker tab
+needs it: `sticky-chat sandbox --build docker --sandbox-image
+sticky-agent-<hash>:latest`, or the "build it now?" that `C-g B` offers.
 
 ### A build that runs out of disk
 

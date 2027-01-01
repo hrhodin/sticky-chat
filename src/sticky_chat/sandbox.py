@@ -735,12 +735,201 @@ def engine_named(name: str = "") -> Fence | None:
 # ------------------------------------------------------------------ the image
 
 
-def dockerfile_path() -> str:
-    return os.path.join(sandbox_dir(), "Dockerfile")
-
-
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# Two kinds of image, and the words for them are the ones said wherever
+# somebody reads about either: the shared environment image, which every
+# project runs in until it says otherwise, and a project-specific
+# environment image, which one project has branched off onto.
+#
+# A project's own is independent of the shared one and not a layer on it,
+# which is the whole of why it exists: the shared image goes on changing -
+# other projects' packages, a newer recipe - and a project that branched
+# off is not to change with it, nor to have its tabs' image rebuilt under
+# them for a package some other project asked for. So it has everything
+# the shared one has, apart: a tag of its own, a Dockerfile of its own
+# (the shared one as it was on the day, and yours to edit from then on),
+# and a package list of its own, in a directory named as the tag is.
+#
+# The tag is made from the project's path, so that the tag alone says
+# which directory an image is built from and nothing has to be looked up:
+# `build_image`, `installed_packages` and `packages` take an image and
+# find the recipe and the list that are that image's.
+SHARED_NAME = "shared environment image"
+PROJECT_NAME = "project-specific environment image"
+PROJECT_TAG = re.compile(r"sticky-agent-([0-9a-f]{12}):latest")
+
+
+def project_key(project: str) -> str:
+    return _digest(os.path.abspath(project))[:12]
+
+
+def project_image(project: str) -> str:
+    """The tag of the project-specific environment image `project` has, or
+    would have."""
+    return f"sticky-agent-{project_key(project)}:latest"
+
+
+def is_project_image(image: str) -> bool:
+    return bool(PROJECT_TAG.fullmatch(image or ""))
+
+
+def image_name(image: str) -> str:
+    """What an image is called where somebody reads it."""
+    return PROJECT_NAME if is_project_image(image) else SHARED_NAME
+
+
+def projects_dir() -> str:
+    return os.path.join(sandbox_dir(), "projects")
+
+
+def recipe_dir(image: str = DEFAULT_IMAGE) -> str:
+    """Where the Dockerfile and the package list `image` is built from are
+    kept: a directory of its own for a project-specific environment image,
+    and the sandbox's for everything else."""
+    found = PROJECT_TAG.fullmatch(image or "")
+    return (os.path.join(projects_dir(), found.group(1)) if found
+            else sandbox_dir())
+
+
+def project_dir(project: str) -> str:
+    return recipe_dir(project_image(project))
+
+
+def branched(project: str) -> bool:
+    """Whether `project` runs on a project-specific environment image."""
+    return os.path.exists(os.path.join(project_dir(project), "in-use"))
+
+
+def image_for(project: str) -> str:
+    """The image a fenced tab opened for `project` runs in: its own where
+    it has branched off, and the shared one otherwise.
+
+    The one place that is decided. A tab opened, moved, restarted after a
+    grant or put back by `resume` asks here, and so does the review that
+    shows what the image holds - so that a project which branched off is
+    never half on one image and half on the other by which key was
+    pressed. An image named on the command line is not this function's
+    business: whoever has one uses it instead of asking.
+    """
+    return project_image(project) if branched(project) else DEFAULT_IMAGE
+
+
+def kept_image(project: str) -> bool:
+    """Whether `project` has had a project-specific environment image
+    before and its recipe and list are still here - in use or not."""
+    return os.path.exists(packages_file(project_image(project)))
+
+
+def branch_recipe(project: str) -> str:
+    """Give `project` a recipe of its own to build from: the shared
+    Dockerfile as it is now, copied. Empty when it is there.
+
+    Copied and not pointed at, because from here on the two are edited
+    and replaced apart. One the project already has - it branched off
+    before, and switched back - is kept as it was left, with its list:
+    switching back deletes nothing, so that branching again is not
+    starting again.
+    """
+    image = project_image(project)
+    if kept_image(project) and os.path.exists(dockerfile_path(image)):
+        return ""
+    try:
+        os.makedirs(recipe_dir(image), exist_ok=True)
+        shutil.copyfile(write_dockerfile(), dockerfile_path(image))
+    except OSError as exc:
+        return f"could not copy the Dockerfile for {project}: {exc}"
+    return ""
+
+
+def tag_image(source: str, target: str, cli: str) -> bool:
+    """Give the image `source` the name `target` as well, in `cli`'s
+    store. No build and no copy: a second name for the same layers, which
+    stays on them when the first name moves to a newer build."""
+    try:
+        done = subprocess.run([cli, "tag", source, target],
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def use_project_image(project: str, on: bool = True) -> None:
+    """Write down that `project` runs on its project-specific environment
+    image from now on, or - `on` false - on the shared one again.
+
+    Only the mark is taken away by switching back. The Dockerfile, the
+    list and the image itself stay: a tab of the project that has not
+    restarted yet is still running in that image, and deleting under it
+    is not ours to decide.
+    """
+    folder = project_dir(project)
+    mark = os.path.join(folder, "in-use")
+    if not on:
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+        return
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "project"), "w", encoding="utf-8") as fh:
+        fh.write(os.path.abspath(project) + "\n")
+    with open(mark, "w", encoding="utf-8") as fh:
+        fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+
+
+def project_images() -> list[tuple[str, str, bool]]:
+    """Every project-specific environment image there is a recipe for, as
+    (project, tag, whether the project is using it), by project."""
+    found = []
+    try:
+        keys = sorted(os.listdir(projects_dir()))
+    except OSError:
+        return []
+    for key in keys:
+        tag = f"sticky-agent-{key}:latest"
+        if not is_project_image(tag):
+            continue
+        try:
+            with open(os.path.join(projects_dir(), key, "project"),
+                      encoding="utf-8") as fh:
+                project = fh.read().strip()
+        except OSError:
+            continue
+        if project:
+            found.append((project, tag, os.path.exists(
+                os.path.join(projects_dir(), key, "in-use"))))
+    return sorted(found)
+
+
+def own_items(project: str, asked: bool = False) -> list[dict]:
+    """The row that moves `project` between the two kinds of image, for
+    the checklist: onto an image of its own where it is on the shared one,
+    and back where it is not. One row, and never both - there is nothing
+    to switch back from until it has branched off."""
+    row = {"kind": "own", "on": False, "write": False, "held": False,
+           "missing": False, "asked": False}
+    if branched(project):
+        return [{**row, "group": PROJECT_NAME, "mode": "switch",
+                 "to": "shared",
+                 "label": f"back to the {SHARED_NAME}",
+                 "note": f"(the {PROJECT_NAME} is kept, not deleted; "
+                         f"package rows are left as they are; restarts "
+                         f"the tab)"}]
+    return [{**row, "group": f"{PROJECT_NAME}: asked for" if asked
+             else PROJECT_NAME, "mode": "branch", "to": "project",
+             "label": f"give this project a {PROJECT_NAME}",
+             "note": "(the one it had before; restarts the tab)"
+             if kept_image(project) else
+             f"(starts as the {SHARED_NAME} is now, then changes apart "
+             f"from it; restarts the tab)",
+             "on": asked, "asked": asked}]
+
+
+def dockerfile_path(image: str = DEFAULT_IMAGE) -> str:
+    return os.path.join(recipe_dir(image), "Dockerfile")
 
 
 def write_dockerfile() -> str:
@@ -864,8 +1053,8 @@ def shm_items(asked: str = "") -> list[dict]:
                if valid_shm(asked) and asked != have else []))
 
 
-def packages_file() -> str:
-    return os.path.join(sandbox_dir(), "packages")
+def packages_file(image: str = DEFAULT_IMAGE) -> str:
+    return os.path.join(recipe_dir(image), "packages")
 
 
 PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{1,62}")
@@ -877,38 +1066,47 @@ def valid_package(name: str) -> bool:
     return bool(PACKAGE_NAME.fullmatch(name or ""))
 
 
-def packages() -> list[str]:
-    """What has been approved for the image beyond the recipe, in the order
-    it was. One list per machine, because there is one image: every fenced
-    tab of every project runs in it."""
+def packages(image: str = DEFAULT_IMAGE) -> list[str]:
+    """What has been approved for `image` beyond the recipe, in the order
+    it was. One list per image: the shared one's is the machine's, because
+    every fenced tab of every project that has not branched off runs in
+    it, and a project-specific environment image has a list of its own
+    that the shared one never reads."""
     try:
-        with open(packages_file(), encoding="utf-8") as fh:
+        with open(packages_file(image), encoding="utf-8") as fh:
             names = fh.read().split()
     except OSError:
         return []
     return list(dict.fromkeys(n for n in names if valid_package(n)))
 
 
-def set_packages(names: list[str]) -> None:
-    os.makedirs(sandbox_dir(), exist_ok=True)
+def set_packages(names: list[str], image: str = DEFAULT_IMAGE) -> None:
+    os.makedirs(recipe_dir(image), exist_ok=True)
     keep = list(dict.fromkeys(n for n in names if valid_package(n)))
-    with open(packages_file() + ".new", "w", encoding="utf-8") as fh:
+    with open(packages_file(image) + ".new", "w", encoding="utf-8") as fh:
         fh.write("".join(name + "\n" for name in keep))
-    os.replace(packages_file() + ".new", packages_file())
+    os.replace(packages_file(image) + ".new", packages_file(image))
 
 
 def package_items(asked: list | tuple = (), rebuild: bool = False,
-                  installed: list | None = None) -> list[dict]:
+                  installed: list | None = None,
+                  image: str = DEFAULT_IMAGE) -> list[dict]:
     """The image's extra packages as rows for the checklist: what is in it
     on request, ticked, and what is asked for now - which may be only that
-    it is built again, to have what a newer recipe or a newer agent has."""
+    it is built again, to have what a newer recipe or a newer agent has.
+
+    Of `image`, and headed with which of the two kinds it is: a project
+    that has branched off is shown its own list and is not shown the
+    shared one's."""
+    which = image_name(image)
+
     def row(group, name, held):
         return {"group": group, "label": name, "kind": "pkg",
                 "mode": "install", "note": "" if held
                 else "(rebuilds the image, then restarts the tab)",
                 "on": True, "write": False, "held": held, "missing": False}
 
-    have = packages()
+    have = packages(image)
     # Approved and in the image are two things, and the image is the one
     # that is asked: a build that failed, or a store that moved, leaves a
     # list that is ahead of it - and then the build is what is owed.
@@ -917,13 +1115,13 @@ def package_items(asked: list | tuple = (), rebuild: bool = False,
     due = rebuild or bool(owed)
     # Always there, so that a build can be had for its own sake: ticked
     # when it was asked for or is owed, and otherwise a row to tick.
-    again = {**row("image: asked for" if due else "image",
-                   "build the image again", False),
+    again = {**row(f"{which}: asked for" if due else which,
+                   f"build the {which} again", False),
              "kind": "rebuild", "mode": "rebuild", "on": due, "asked": due}
-    return ([row("image: approved, not in the image yet"
-                 if name in owed else "image: installed on request",
+    return ([row(f"{which}: approved, not in the image yet"
+                 if name in owed else f"{which}: installed on request",
                  name, True) for name in have]
-            + [row("image: asked for", name, False)
+            + [row(f"{which}: asked for", name, False)
                for name in dict.fromkeys(asked)
                if valid_package(name) and name not in have]
             + [again])
@@ -1026,14 +1224,16 @@ def installed_packages(image: str = DEFAULT_IMAGE,
     image; None where it does not say - a recipe of your own without the
     label - and the list on disk has to be believed."""
     try:
-        with open(dockerfile_path(), encoding="utf-8") as fh:
+        with open(dockerfile_path(image), encoding="utf-8") as fh:
             there = fh.read()
     except OSError:
         there = DOCKERFILE
     # A recipe of sticky's own from before the label is replaced by the
     # next build, so its image is asked too - and, having no label, says
-    # that nothing asked for is in it, which offers the build.
-    if "sticky-chat.packages" not in there and not recipe_is_ours(there):
+    # that nothing asked for is in it, which offers the build. Not a
+    # project's copy: nothing replaces that one.
+    if "sticky-chat.packages" not in there and (
+            is_project_image(image) or not recipe_is_ours(there)):
         return None
     try:
         done = subprocess.run(
@@ -1061,7 +1261,18 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     one you are, by number, because that is the uid both engines are then
     told to run as.
     """
-    path = write_dockerfile()
+    # A project-specific environment image is built from the project's own
+    # copy of the recipe, which no newer sticky replaces, and with the
+    # project's own list: nothing the shared one has is read here, and
+    # nothing of the shared one's is written.
+    if is_project_image(image):
+        path = dockerfile_path(image)
+        if not os.path.exists(path):
+            return (f"{image} has no Dockerfile to be built from: {path} "
+                    f"is not there")
+    else:
+        path = write_dockerfile()
+    again = build_hint(image, cli)
     # The date, so that the agents are fetched again by the first build of a
     # day and come from the cache for the rest of it. A Dockerfile without
     # the argument is told about one it does not use, which is a warning.
@@ -1074,7 +1285,7 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
         command += ["--build-arg", f"BASE={base}"]
     # The list as it would be, where the caller has one: it is written
     # down only once an image holds it.
-    extra = packages() if extra is None else [
+    extra = packages(image) if extra is None else [
         name for name in dict.fromkeys(extra) if valid_package(name)]
     if extra:
         try:
@@ -1093,7 +1304,7 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
                     f'  RUN if [ -n "$PACKAGES" ]; then apt-get update && '
                     f"apt-get install -y --no-install-recommends $PACKAGES; "
                     f"fi\nbefore the agents are installed, then "
-                    f"`sticky-chat sandbox --build {cli}`")
+                    f"`{again}`")
         command += ["--build-arg", f"PACKAGES={' '.join(extra)}"]
     command.append(sandbox_dir())
     fence = engine_named(cli)
@@ -1121,11 +1332,37 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
         # that it does not have to be found.
         return "\n".join([f"{cli} build failed", *tail,
                            f"all of it is in {build_log()}",
-                           f"edit {path}, then `sticky-chat sandbox --build "
-                           f"{cli}` to try again"])
-    if before and image_id(image, cli) not in ("", before):
+                           f"edit {path}, then `{again}` to try again"])
+    # Only an image no name is left on. The one this build replaced may be
+    # the image a project branched off onto by name, or the shared one a
+    # project's first image was a second name for - and an image with one
+    # name left is deleted by its id without a word of complaint.
+    if before and image_id(image, cli) not in ("", before) \
+            and not still_named(before, cli):
         sweep_images(cli, before)
     return ""
+
+
+def build_hint(image: str, engine: str) -> str:
+    """The command that builds `image` for `engine`, to be said."""
+    return (f"sticky-chat sandbox --build {engine}"
+            + (f" --sandbox-image {image}" if is_project_image(image)
+               else ""))
+
+
+def still_named(image: str, cli: str) -> bool:
+    """Whether any tag still names the image with this id. Yes where the
+    engine does not say: the question is asked before deleting."""
+    try:
+        done = subprocess.run([cli, "image", "inspect", "--format",
+                               "{{json .RepoTags}}", image],
+                              capture_output=True, text=True, timeout=20)
+        if done.returncode:
+            return False                # no such image: nothing to keep
+        last = ((done.stdout or "").strip().splitlines()[-1:] or [""])[0]
+        return bool(json.loads(last or "null"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
 
 
 def build_scratch(fence: Fence) -> str:
@@ -1201,7 +1438,9 @@ def ensure_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
     """
     if image_built(image, cli):
         return ""
-    if image != DEFAULT_IMAGE:
+    ours = image == DEFAULT_IMAGE or (
+        is_project_image(image) and os.path.exists(dockerfile_path(image)))
+    if not ours:
         # Somebody else's image: building it from our Dockerfile would
         # produce something that is not what they named, under their name.
         return f"no such image: {image}"
@@ -1937,6 +2176,7 @@ REQUEST_SCRIPT = """\
 #   sticky-request /a /b --write /c --why the dataset and somewhere to save
 #   sticky-request --net pypi.org --repo github.com/owner/name --why to install
 #   sticky-request --pkg cmake --pkg libssl-dev --why to build the extension
+#   sticky-request --own-image --why so that other tabs are not rebuilt
 #
 # Every path in one go, because each answer restarts the tab. Paths are
 # read-only until --write, which holds for the paths after it (--read
@@ -1965,6 +2205,8 @@ while [ $# -gt 0 ]; do
 " ;;
     --rebuild) list="${list}rebuild	image
 " ;;
+    --own-image) list="${list}own	image
+" ;;
     /*) list="$list$mode	$1
 " ;;
     *) why="$*"; break ;;
@@ -1972,7 +2214,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$list" ]; then
-  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--shm SIZE] [--rebuild] [--why reason]" >&2
+  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--shm SIZE] [--rebuild] [--own-image] [--why reason]" >&2
   exit 2
 fi
 dir="$HOME/%s"
@@ -2040,6 +2282,20 @@ If the user allows it the image is rebuilt with it, which takes a few
 minutes, and this tab restarts as for a path. `{command} --rebuild` asks
 for the rebuild alone: for what a newer sticky-chat puts in the image, or
 a newer version of yourself.
+
+Every project runs in the shared environment image unless it has been
+given a project-specific environment image: an image of its own, with its
+own package list, that starts as the shared one is now and changes apart
+from it afterwards. Ask for one when that is useful - to add packages
+without rebuilding the shared environment image under the tabs of other
+projects, or to keep this project's environment from changing when the
+shared one does:
+
+    {command} --own-image --pkg cmake --why the reason
+
+From then on `--pkg` and `--rebuild` in this project build only the
+project-specific environment image. Only this tab restarts; other tabs of
+the project move to it when they next restart.
 
 A container's shared memory (/dev/shm) is limited - `df -h /dev/shm` says
 to what. If data-loader workers die with "bus error" or "no space left on
@@ -2211,9 +2467,12 @@ def requests_for(home: str, project: str) -> list[dict]:
         if len(rows) < 3 or not (under(rows[0], here)
                                  or under(os.path.realpath(rows[0]), real)):
             continue
-        items, net, pkgs, shm, rebuild = [], [], [], "", False
+        items, net, pkgs, shm, rebuild, own = [], [], [], "", False, False
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
+            if tab and mode == "own":
+                own = True
+                continue
             if tab and mode == "rebuild":
                 rebuild = True
                 continue
@@ -2237,13 +2496,13 @@ def requests_for(home: str, project: str) -> list[dict]:
             if (tab and mode in ("read", "write") and path.startswith("/")
                     and path.isprintable()):
                 items.append((os.path.normpath(path), mode == "write"))
-        if items or net or pkgs or shm or rebuild:
+        if items or net or pkgs or shm or rebuild or own:
             found.append({"file": os.path.join(folder, name),
                           "why": plain(rows[1].strip()),
                           "items": items[:REQUEST_PATHS],
                           "net": net[:REQUEST_PATHS],
                           "pkgs": pkgs[:REQUEST_PATHS], "shm": shm,
-                          "rebuild": rebuild})
+                          "rebuild": rebuild, "own": own})
     return found
 
 
@@ -2714,7 +2973,8 @@ def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
     return items
 
 
-def reach(fence: Fence, project: str, agent_name: str) -> list[tuple]:
+def reach(fence: Fence, project: str, agent_name: str,
+          image: str = "") -> list[tuple]:
     """What a tab of `agent_name` on `project` is let reach behind `fence`,
     as (heading, what, how) rows: said before a tab is moved in, so that yes
     is said to a list and not to a word.
@@ -2734,8 +2994,15 @@ def reach(fence: Fence, project: str, agent_name: str) -> list[tuple]:
     if shm_size(fence):
         rows.append(("memory", f"shared memory up to {shm_size(fence)}",
                      "/dev/shm, for data-loader workers"))
-    if fence.uses_image and packages():
-        rows.append(("image", "with " + ", ".join(packages()),
+    # Which image, where it is not the one every project has: the list
+    # under it is then that image's own, and a different one from the
+    # shared list somebody may remember approving.
+    image = image or image_for(project)
+    if fence.uses_image and is_project_image(image):
+        rows.append(("image", f"the {PROJECT_NAME}",
+                     f"{image}, this project's own"))
+    if fence.uses_image and packages(image):
+        rows.append(("image", "with " + ", ".join(packages(image)),
                      "installed on request"))
     if fence is BWRAP:
         rows.append(("folders", "/usr, /etc and the system's programs",
@@ -3652,6 +3919,30 @@ def inner_command(command: str) -> str:
 
 def rejoin(fence: str, command: str) -> str:
     return f"{fence} {command}" if fence else command
+
+
+def follow_project(command: str, project: str) -> str:
+    """A remembered command line, on the image its project runs in now.
+
+    A tab put back by `resume` comes back on the line it was recorded
+    with, image and all - and the project may have branched off onto a
+    project-specific environment image since, or switched back. Only
+    between the two kinds sticky itself chooses: an image you named is
+    still the one you named. And only onto an image that is there, in
+    that engine's store: a tab put back does not wait for a build, and
+    the line it had is one that ran.
+    """
+    fence, inside = split_command(command)
+    named = fence_named(fenced_by(command)) if fence and project else None
+    if not named or not named.uses_image:
+        return command
+    words = shlex.split(fence)
+    was, now = words[-1], image_for(project)
+    if was == now or not (was == DEFAULT_IMAGE or is_project_image(was)) \
+            or not image_built(now, named.cli):
+        return command
+    return rejoin(" ".join(shell_quote(w) for w in [*words[:-1], now]),
+                  inside)
 
 
 # What a container runs that is not a job: its init, and sticky's own way

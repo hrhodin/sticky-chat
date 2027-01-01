@@ -60,12 +60,16 @@ from .sandbox import (
     FENCES,
     NETWORK_FS,
     OFF,
+    PROJECT_NAME,
+    SHARED_NAME,
     _same_disk,
     agent_home,
     apply_net,
     asked_for,
     box_jobs,
     box_of,
+    branch_recipe,
+    build_hint,
     build_image,
     carry_history,
     default_fence,
@@ -78,14 +82,19 @@ from .sandbox import (
     fence_named,
     fenced_by,
     filesystem_of,
+    follow_project,
     gpu_note,
     grant,
     granted,
     home_of,
     ids_unset,
     image_built,
+    image_for,
+    image_name,
     inner_command,
     installed_packages,
+    is_project_image,
+    kept_image,
     linked_places,
     make_home,
     move_store,
@@ -93,8 +102,11 @@ from .sandbox import (
     net_of,
     net_on,
     one_uid,
+    own_items,
     package_items,
     packages,
+    project_image,
+    project_images,
     reach,
     refence,
     rejoin,
@@ -119,9 +131,11 @@ from .sandbox import (
     store_room,
     store_target,
     suggested_fence,
+    tag_image,
     try_out,
     unavailable,
     unreachable,
+    use_project_image,
     valid_shm,
     warm_up,
     what_to_do,
@@ -1378,7 +1392,8 @@ def reopen_tab(tm: Tmux, record: dict, client: str | None) -> tuple[str, str]:
     drift apart on which line a record is reopened with.
     """
     agent = agent_named(record.get("agent"))
-    command = resume_command(record, agent)
+    command = follow_project(resume_command(record, agent),
+                             record.get("project") or "")
     left = open_tab(tm, record, command, client)
     if left or not agent.can_resume:
         return left, ""
@@ -2592,7 +2607,7 @@ def fence_tab(command: str, project: str, agent: Agent, args,
         # where somebody is looking.
         print(f"sticky: the {fence.name} sandbox is not proven yet - "
               f"{fence.caveat}.", file=sys.stderr)
-    image = (getattr(args, "sandbox_image", "") or DEFAULT_IMAGE)
+    image = (getattr(args, "sandbox_image", "") or image_for(project))
     # Nobody asked for this fence on this command line - it is the answer on
     # record - and the first tab of an engine has an image to build before it
     # can open: a base image pulled and a few minutes of building, which is
@@ -2612,7 +2627,7 @@ def fence_tab(command: str, project: str, agent: Agent, args,
                        f"now? (a few minutes, and a base image to "
                        f"download)", "y/n") != "y":
         print(f"sticky: no {image} for {fence.name} yet, so this tab is not "
-              f"fenced - `sticky-chat sandbox --build {fence.name}` builds "
+              f"fenced - `{build_hint(image, fence.name)}` builds "
               f"one", file=sys.stderr)
         return refence(command, fence_named("off"), project, agent)
     if fence.uses_image:
@@ -3014,8 +3029,7 @@ def move_blocked(want, image: str, command: str, project: str,
     # image for docker has not built it for podman.
     if not image_built(image, want.cli):
         return (f"{image} is not built for {want.cli} yet. The command "
-                f"that builds it: `sticky-chat sandbox --build "
-                f"{want.name}`"), True
+                f"that builds it: `{build_hint(image, want.name)}`"), True
     program = (shlex.split(inner_command(command)) or [""])[0]
     if program and not runs_in_image(image, program, extra, want.cli):
         # The whole word, path and all: a tab running
@@ -3023,8 +3037,8 @@ def move_blocked(want, image: str, command: str, project: str,
         # has, and saying "no claude in it" of an image that has one sends
         # you looking in the wrong place.
         return (f"{image} has no {program} in it: add it to "
-                f"{dockerfile_path()}, then build the image with this "
-                f"command: `sticky-chat sandbox --build {want.name}`"), False
+                f"{dockerfile_path(image)}, then build the image with this "
+                f"command: `{build_hint(image, want.name)}`"), False
     # A fence that runs the host's own programs answers the same question
     # off the path. It is asked all the same, and for the same reason: this
     # is the last moment at which the tab is still whole.
@@ -3134,14 +3148,17 @@ def move_tab(args) -> int:
             # What would stop the move is asked here, where there is a
             # pane to say it in and to build in: said afterwards it is one
             # line on tmux's message line, and gone with the next.
-            image = getattr(args, "sandbox_image", "") or DEFAULT_IMAGE
+            image = (getattr(args, "sandbox_image", "")
+                     or image_for(project))
             extra = list(getattr(args, "sandbox_arg", None) or [])
             why, unbuilt = move_blocked(want, image, command, project, extra)
             if unbuilt:
                 # Without the command: it is what `y` does here.
-                print(f"\n  {image} is not built for {want.cli} yet.\n\n"
-                      f"  Building it takes a few minutes, once for this "
-                      f"machine, and is shown here.")
+                print(f"\n  {image} is not built for {want.cli} yet."
+                      + (f"\n  It is this project's {PROJECT_NAME}."
+                         if is_project_image(image) else "")
+                      + "\n\n  Building it takes a few minutes, once for "
+                        "this machine, and is shown here.")
                 outcome, typed = prompt_line("\n  build it now? y/N> ", "")
                 if outcome != "save" or typed.strip().lower() != "y":
                     return 0
@@ -3165,7 +3182,7 @@ def move_tab(args) -> int:
                       f"the restart stops only the agent, which resumes."
                       f"{RESET}")
             if want is not OFF:
-                print_reach(want, project, agent.name)
+                print_reach(want, project, agent.name, image)
             question = ("move the tab in" if want is not OFF
                         else "restart the tab")
             if losing:
@@ -3176,7 +3193,7 @@ def move_tab(args) -> int:
             tm.ok("run-shell", "-b", " ".join(shell_quote(w) for w in go))
             return 0
 
-    image = getattr(args, "sandbox_image", "") or DEFAULT_IMAGE
+    image = getattr(args, "sandbox_image", "") or image_for(project)
     extra = list(getattr(args, "sandbox_arg", None) or [])
     why, _ = move_blocked(want, image, command, project, extra)
     if why:
@@ -3535,10 +3552,11 @@ def print_jobs(jobs: list[dict], where: str,
               f"{job['fate']:<{fates}}  {truncate(job['command'], room)}")
 
 
-def print_reach(fence, project: str, agent_name: str) -> None:
+def print_reach(fence, project: str, agent_name: str,
+                image: str = "") -> None:
     """What the tab will be let reach behind `fence`, under its headings."""
     wide = max(40, terminal_width() - 4)
-    rows = reach(fence, project, agent_name)
+    rows = reach(fence, project, agent_name, image)
     kind = {"bwrap": "namespace"}.get(fence.name, f"{fence.name} box")
     print(f"\n  {BOLD}In the {kind} this tab can reach{RESET}")
     names = max(len(head) for head, _, _ in rows if head != "not")
@@ -3873,6 +3891,13 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
     build = next((n for n, item in enumerate(items, 1)
                   if item.get("kind") == "rebuild"), 0)
     along = False
+    # The row that gives the project an image of its own, or takes it back
+    # to the shared one: there when the list is an image tab's, and a
+    # letter of its own either way, so that `s` is only ever an answer
+    # where there is something to switch back from.
+    own = next((n for n, item in enumerate(items, 1)
+                if item.get("kind") == "own"), 0)
+    back = bool(own) and items[own - 1].get("to") == "shared"
     while True:
         can = [n for n, item in enumerate(items, 1) if not item["missing"]]
         if build:
@@ -3922,8 +3947,13 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
         if add:
             keys.append("  p  add a path")
         if build:
-            keys.append(f"  b  tick or untick: build the image again "
+            keys.append(f"  b  tick or untick: {items[build - 1]['label']} "
                         f"(row {build})")
+        if own:
+            keys.append(f"  s  tick or untick: back to the {SHARED_NAME} "
+                        f"(row {own})" if back else
+                        f"  o  tick or untick: a {PROJECT_NAME} for this "
+                        f"project (row {own})")
         fixed = [line for line in head if line is not None] + warn + keys
         page = max(3, min(ROWS_SHOWN, height - len(fixed) - 9))
         pages = len(items) > page
@@ -3958,6 +3988,9 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
             else:
                 checked ^= {build}
             continue
+        if own and typed == ("s" if back else "o"):
+            checked ^= {own}
+            continue
         if typed == "p" and add:
             for item in add() or []:
                 if not any(item["label"] == old["label"] for old in items):
@@ -3987,9 +4020,18 @@ def apply_items(project: str, items: list[dict], checked: set,
     """
     done = {"granted": [], "withdrawn": [], "refused": [], "problem": "",
             "net": [], "net_withdrawn": [], "packages": [],
-            "packages_removed": [], "shm": "", "rebuild": False}
+            "packages_removed": [], "shm": "", "rebuild": False,
+            "own": ""}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
+        if item.get("kind") == "own":
+            # Which image the project runs in: "project" or "shared".
+            # Only noted, like a package, and for the same reason.
+            if ticked:
+                done["own"] = item["to"]
+            elif item.get("asked"):
+                done["refused"].append(item["label"])
+            continue
         if item.get("kind") == "rebuild":
             if ticked:
                 done["rebuild"] = True
@@ -4039,6 +4081,14 @@ def apply_items(project: str, items: list[dict], checked: set,
             done["granted"].append((item["label"], write))
         elif item["group"] == GROUP_ASKED:
             done["refused"].append(item["label"])
+    if done["own"] == "shared":
+        # The package rows on this list were the project-specific
+        # environment image's, which is being left: what was ticked there
+        # is not carried over onto the shared one, where it would be a
+        # rebuild for every project that nobody was shown.
+        done["refused"] += done["packages"]
+        done["packages"], done["packages_removed"] = [], []
+        done["rebuild"] = False
     return done
 
 
@@ -4072,13 +4122,20 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
         parts.append("Shared memory (/dev/shm) is now "
                      + ("the default" if done["shm"] == "default"
                         else "up to " + done["shm"]) + ".")
+    which = done.get("which") or "image"
+    if done.get("own") == "project":
+        parts.append(f"This project now has a {PROJECT_NAME}: packages "
+                     f"you ask for are installed in it alone, and it no "
+                     f"longer changes when the {SHARED_NAME} does.")
+    if done.get("own") == "shared":
+        parts.append(f"This project is back on the {SHARED_NAME}.")
     if done.get("rebuild"):
-        parts.append("The image was built again.")
+        parts.append(f"The {which} was built again.")
     if done.get("packages"):
-        parts.append("Installed in the image: "
+        parts.append(f"Installed in the {which}: "
                      + some(done["packages"]) + ".")
     if done.get("packages_removed"):
-        parts.append("Removed from the image: "
+        parts.append(f"Removed from the {which}: "
                      + some(done["packages_removed"]) + ".")
     if done["refused"]:
         parts.append("Not approved: " + some(done["refused"]) + ".")
@@ -4096,6 +4153,91 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
     return ("sticky: your access request was answered. " + " ".join(parts)
             + " Nothing changed and nothing was restarted; carry on "
               "without these or say what you need them for.")
+
+
+def settle_image(project: str, fence, done: dict, can_ask: bool = True,
+                 tm: Tmux | None = None) -> str:
+    """Make the image `project` runs in what an answer said: packages in
+    or out, a build for its own sake, and which of the two kinds of image
+    it is. Empty when it is done, or when there was nothing to do.
+
+    One image is touched and never both. A project on the shared
+    environment image changes the shared list and builds the shared
+    image; a project that has branched off changes its own list and
+    builds its own image, from its own Dockerfile - and the shared one,
+    and every other project's, is neither read for that nor written.
+
+    Branching off builds nothing where nothing has to be built. The first
+    project-specific environment image is the shared one under a second
+    name, when the shared one is there and holds what its list says: the
+    same layers, and a tag that stays on them when the shared name moves
+    on to a newer build. With a package in the same answer, or no shared
+    image that can be taken at its word, it is built. A project that had
+    one before gets that one back as it was left.
+
+    Nothing is written down before the image is there: the list once an
+    image holds it, and which image the project runs in once there is
+    such an image to run in. A build that fails, or a pane closed while
+    it runs, leaves every file as it was and the request still waiting.
+    """
+    own, cli = done.get("own", ""), fence.cli
+
+    def build(image: str, wanted: list[str]) -> str:
+        stay_open(tm)
+        first = not (image_built(DEFAULT_IMAGE, cli)
+                     or image_built(image, cli))
+        problem = ((offer_store_fix(fence) if can_ask else "")
+                   or make_room(fence, can_ask, first=first))
+        if not problem:
+            print(f"\n  {BOLD}building the {image_name(image)} for {cli} "
+                  f"with: {' '.join(wanted) or 'no extra packages'}{RESET}"
+                  f"\n  this takes a few minutes, and the tab restarts "
+                  f"after it\n", flush=True)
+        return problem or build_image(image, cli, quiet=not can_ask,
+                                      extra=wanted)
+
+    if own == "shared":
+        # Back onto an image that has to be there to be restarted on. Its
+        # list is as the shared image has it: nothing of the project's
+        # goes over.
+        if not image_built(DEFAULT_IMAGE, cli):
+            problem = build(DEFAULT_IMAGE, packages())
+            if problem:
+                return problem
+        use_project_image(project, False)
+        return ""
+    change = bool(done["packages"] or done["packages_removed"]
+                  or done["rebuild"])
+    if not own and not change:
+        return ""
+    image = project_image(project) if own else image_for(project)
+    kept = kept_image(project)
+    # What the list starts from: the image's own, or - for a project
+    # branching off for the first time - the shared one's as it is now.
+    base = packages(image) if not own or kept else packages()
+    wanted = list(dict.fromkeys(
+        [name for name in base if name not in done["packages_removed"]]
+        + done["packages"]))
+    made = False
+    if own:
+        problem = branch_recipe(project)
+        if problem:
+            return problem
+        if not change and kept:
+            made = image_built(image, cli)
+        elif not change:
+            held = installed_packages(DEFAULT_IMAGE, cli)
+            made = (image_built(DEFAULT_IMAGE, cli) and held is not None
+                    and sorted(held) == sorted(base)
+                    and tag_image(DEFAULT_IMAGE, image, cli))
+    if not made:
+        problem = build(image, wanted)
+        if problem:
+            return problem
+    set_packages(wanted, image)
+    if own:
+        use_project_image(project)
+    return ""
 
 
 def cmd_grant(args) -> int:
@@ -4206,38 +4348,21 @@ def cmd_grant(args) -> int:
             say(done["problem"])
             return 1
         rebuilt = bool(done["packages"] or done["packages_removed"]
-                       or done["rebuild"])
+                       or done["rebuild"] or done["own"])
         if rebuilt:
-            # The list first, because the build reads it; put back if the
-            # build fails, so that a name apt does not know is not tried
-            # again by every build after this one.
-            # Written down only once an image holds them: a build that
-            # fails, or a pane closed while it runs, leaves the list as it
-            # was and the request still waiting.
-            wanted = [name for name in packages()
-                      if name not in done["packages_removed"]] \
-                + done["packages"]
-            cli = fence_named(fence).cli
-            stay_open(tm)
-            problem = ((offer_store_fix(fence_named(fence))
-                        if not approve else "")
-                       or make_room(fence_named(fence), not approve,
-                                    first=not image_built(DEFAULT_IMAGE,
-                                                          cli)))
-            if not problem:
-                print(f"\n  {BOLD}building the image for {cli} with: "
-                      f"{' '.join(wanted) or 'no extra packages'}{RESET}\n"
-                      f"  this takes a few minutes, and the tab restarts "
-                      f"after it\n", flush=True)
-            problem = (problem
-                       or build_image(DEFAULT_IMAGE, cli,
-                                      quiet=bool(approve), extra=wanted))
-            if not problem:
-                set_packages(wanted)
+            # Which image this answer is about, said by its kind: the one
+            # the project is moving to, where it is moving.
+            tag = project_image(project)
+            done["which"] = image_name(
+                tag if done["own"] == "project" else DEFAULT_IMAGE
+                if done["own"] == "shared" else image_for(project))
+            problem = settle_image(project, fence_named(fence), done,
+                                   not approve, tm)
             if problem:
                 print(f"\n  {problem}\n")
-                say("the image was not rebuilt, and nothing changed: "
-                    + problem.splitlines()[0])
+                say(f"the {done['which']} was not "
+                    + ("made" if done["own"] == "project" else "rebuilt")
+                    + ", and nothing changed: " + problem.splitlines()[0])
                 if not approve:
                     prompt_line("  Enter closes this> ", "")
                 return 1
@@ -4270,12 +4395,23 @@ def cmd_grant(args) -> int:
         if done["shm"]:
             parts.append("shared memory is " + ("the default again"
                          if done["shm"] == "default" else done["shm"]))
+        which = done.get("which", "image")
+        others = ("other tabs of this project pick it up when they next "
+                  "restart")
+        if done["own"] == "project":
+            parts.append(f"this project now runs on a {PROJECT_NAME} "
+                         f"({tag}); {others}")
+        if done["own"] == "shared":
+            parts.append(f"this project is back on the {SHARED_NAME}; "
+                         f"{others}; its {PROJECT_NAME} ({tag}) is kept, "
+                         f"not deleted")
         if done["rebuild"]:
-            parts.append("the image was built again")
+            parts.append(f"the {which} was built again")
         if done["packages"]:
-            parts.append("the image now has " + ", ".join(done["packages"]))
+            parts.append(f"the {which} now has "
+                         + ", ".join(done["packages"]))
         if done["packages_removed"]:
-            parts.append("the image no longer has "
+            parts.append(f"the {which} no longer has "
                          + ", ".join(done["packages_removed"]))
         return restart("; ".join(parts),
                        outcome_text(done, True, linked_left)
@@ -4297,12 +4433,18 @@ def cmd_grant(args) -> int:
             for name in request.get("pkgs", [])))
         asked_shm = next((request["shm"] for request in reversed(waiting)
                           if request.get("shm")), "")
+        asked_own = any(request.get("own") for request in waiting)
+        image = image_for(project)
+        branched_now = is_project_image(image)
         if boxed:
             items += shm_items(asked_shm)
             items += package_items(
                 asked_pkgs,
                 any(request.get("rebuild") for request in waiting),
-                installed_packages(DEFAULT_IMAGE, fence_named(fence).cli))
+                installed_packages(image, fence_named(fence).cli), image)
+            # Asked for by a project that already has one is nothing to
+            # answer: the row there is the one that switches back.
+            items += own_items(project, asked_own)
         elif asked_pkgs:
             # A namespace runs this machine's own programs, and a tab on
             # the host is the host: there is no image to add anything to.
@@ -4317,6 +4459,18 @@ def cmd_grant(args) -> int:
                             + ", ".join(asked_pkgs) + " to. The user has "
                             "to install it on the machine.", 0)
                 return 0
+        elif asked_own and not items and not wanted:
+            # The same, of the image itself: there is none in this tab
+            # for the project to have one of its own of.
+            for request in waiting:
+                settle(request)
+            say(f"a {PROJECT_NAME} was asked for, and this tab runs in "
+                f"no image")
+            if tm and pane:
+                prefill(tm, pane, "sticky: this tab runs this machine's "
+                        f"own programs and no image, so there is no "
+                        f"{PROJECT_NAME} to give this project.", 0)
+            return 0
         if gate:
             items += net_items(gate, wanted)
         elif wanted and not items:
@@ -4364,14 +4518,25 @@ def cmd_grant(args) -> int:
                 "it is stopped: running jobs, watchers, scheduled checks."
                 + running
                 + (" Network rows take effect at once." if gate else "")
-                + (" A package rebuilds the image first, for every fenced "
-                   "tab on this machine, which takes a few minutes."
+                + (f" A package rebuilds the {image_name(image)} first, "
+                   + ("which only this project's tabs run in"
+                      if is_project_image(image) else
+                      "for every fenced tab on this machine that runs in "
+                      "it") + ", which takes a few minutes."
                    if any((i.get("kind") == "pkg" and not i["held"])
                           or (i.get("kind") == "rebuild" and i["on"])
                           for i in items) else "")
+                + ((f" Switching back to the {SHARED_NAME}"
+                    if branched_now else
+                    f" Giving this project a {PROJECT_NAME}")
+                   + " restarts only this tab: other tabs of this project "
+                     "pick it up when they next restart." if boxed else "")
                 if fenced else "",
                 "A change to paths restarts this tab and stops what the "
-                "agent started in it." + running if fenced else "",
+                "agent started in it." + running
+                + (" A change of image: this tab now, the project's other "
+                   "tabs at their next restart." if boxed else "")
+                if fenced else "",
                 asked=bool(waiting), add=typed_path,
                 stopped=plan["stopped"])
         if answer == "":
@@ -4587,6 +4752,20 @@ def cmd_sandbox(args) -> int:
         for n, line in enumerate(wrap(note, max(40, terminal_width() - 6), 3)):
             print(f"  {DIM}{' ' if n else chr(0x2022)} {line}{RESET}")
     print(f"\n  images    built from {dockerfile_path()}")
+    # The projects that have branched off, or did: one line each, with
+    # which engines hold the image, because each keeps its own store.
+    own = project_images()
+    if own:
+        print(f"\n  {PROJECT_NAME}s")
+    engines = [fence for fence in FENCES
+               if fence.uses_image and not unavailable(fence)]
+    for project, tag, used in own:
+        built = [fence.name for fence in engines
+                 if image_built(tag, fence.cli)]
+        print(f"    {project}  {tag}  "
+              + (f"built for {', '.join(built)}" if built else "not built")
+              + ("" if used else f"; not in use, the project is on the "
+                                 f"{SHARED_NAME}"))
     # Only the ones that have one. A home is made the first time a tab of
     # that agent is fenced, and an empty list is the honest answer before
     # any has been.

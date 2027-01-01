@@ -3451,10 +3451,11 @@ class TestTheJobsOfATab:
         assert box.packages() == ["cmake", "libssl-dev"]
         rows = box.package_items(["cmake", "ninja-build"])
         assert [(r["group"], r["label"], r["held"]) for r in rows] == [
-            ("image: installed on request", "cmake", True),
-            ("image: installed on request", "libssl-dev", True),
-            ("image: asked for", "ninja-build", False),
-            ("image", "build the image again", False)]
+            ("shared environment image: installed on request", "cmake", True),
+            ("shared environment image: installed on request", "libssl-dev",
+             True),
+            ("shared environment image: asked for", "ninja-build", False),
+            ("shared environment image", "build the shared environment image again", False)]
         # Always offered, and ticked only when it is asked for or owed.
         assert rows[-1]["on"] is False and rows[-1]["asked"] is False
         ran = []
@@ -3656,15 +3657,17 @@ class TestTheJobsOfATab:
         box.set_packages(["cmake", "gdb"])
         rows = box.package_items([], False, installed=["cmake"])
         assert [(r["group"], r["label"]) for r in rows] == [
-            ("image: installed on request", "cmake"),
-            ("image: approved, not in the image yet", "gdb"),
-            ("image: asked for", "build the image again")]
+            ("shared environment image: installed on request", "cmake"),
+            ("shared environment image: approved, not in the image yet", "gdb"),
+            ("shared environment image: asked for",
+             "build the shared environment image again")]
         assert rows[-1]["on"] is True
         # Where the image cannot say, the list is believed and the build
         # is there to tick, not ticked.
         rows = box.package_items()
         assert [r["group"] for r in rows] == [
-            "image: installed on request"] * 2 + ["image"]
+            "shared environment image: installed on request"] * 2 + [
+                "shared environment image"]
         assert rows[-1]["on"] is False
         # A recipe of sticky's own from before the label is asked of the
         # image all the same, which has no label and so holds nothing.
@@ -3696,7 +3699,8 @@ class TestTheJobsOfATab:
         cmds = sticky.commands
         box.set_packages(["gdb"])
         items = box.package_items(["cmake"])      # gdb, cmake, build
-        assert [i["label"] for i in items][-1] == "build the image again"
+        assert [i["label"] for i in items][-1] == (
+            "build the shared environment image again")
 
         def answer(*typed):
             typed = list(typed)
@@ -3848,6 +3852,10 @@ class TestTheJobsOfATab:
         text = sticky.commands.outcome_text(
             {**done, "packages": ["cmake"]}, True)
         assert "Installed in the image: cmake." in text
+        assert "Installed in the shared environment image: cmake." in (
+            sticky.commands.outcome_text(
+                {**done, "packages": ["cmake"],
+                 "which": "shared environment image"}, True))
         assert "Removed from the image: gdb." in text
 
     def test_the_card_comes_with_what_finds_it(
@@ -3899,3 +3907,394 @@ class TestTheJobsOfATab:
             text = fh.read()
         assert text.count("refence --check --sandbox") == 2
         assert "bind j run-shell -b '@BIN@ jobs --ask" in text
+
+
+class TestAProjectWithAnImageOfItsOwn:
+    """The shared environment image, and a project-specific one beside it.
+
+    Every project runs in the shared image until it branches off. What is
+    asserted here is that the two are apart from then on: which image a
+    project's tabs run in is one answer asked in one place, a project's
+    packages build its own image from its own recipe and leave the shared
+    list alone, a shared build leaves the project's alone, and switching
+    back is there to be chosen only where there is something to switch
+    back from. No engine is run: `subprocess.run` is stood in for, and
+    what it was asked is what is read.
+    """
+
+    def engine(self, box, monkeypatch, built=("sticky-agent:latest",),
+               label="", fails=()):
+        """An engine that has the images in `built`, whose label says
+        `label`, and for which the words in `fails` do not work. What it
+        was asked, in order."""
+        ran = []
+        have = set(built)
+
+        def run(command, **kw):
+            ran.append(command)
+            code, out = 0, ""
+            if command[1] in fails:
+                code = 1
+            elif command[1:3] == ["image", "ls"]:
+                out = "abc\n" if command[-1] in have else ""
+            elif command[1:3] == ["image", "inspect"]:
+                code, out = (0, label + "\n") if command[-1] in have \
+                    else (1, "")
+            elif command[1] in ("tag", "build"):
+                have.add(command[3] if command[1] == "tag"
+                         else command[command.index("-t") + 1])
+            return argparse.Namespace(returncode=code, stdout=out,
+                                      stderr="no" if code else "")
+
+        monkeypatch.setattr(box.subprocess, "run", run)
+        monkeypatch.setattr(box, "host_base", lambda: "")
+        return ran
+
+    def quiet(self, sticky, monkeypatch):
+        cmds = sticky.commands
+        monkeypatch.setattr(cmds, "offer_store_fix", lambda *a, **k: "")
+        monkeypatch.setattr(cmds, "make_room", lambda *a, **k: "")
+        monkeypatch.setattr(cmds, "stay_open", lambda tm: None)
+        return cmds
+
+    def answer(self, **fields):
+        return {"packages": [], "packages_removed": [], "rebuild": False,
+                "own": "", **fields}
+
+    def test_a_project_is_on_the_shared_image_until_it_branches(
+            self, box, tmp_path):
+        project = str(tmp_path / "proj")
+        assert box.image_for(project) == box.DEFAULT_IMAGE
+        assert not box.branched(project)
+        tag = box.project_image(project)
+        assert box.is_project_image(tag) and tag != box.DEFAULT_IMAGE
+        assert tag == box.project_image(project + "/")      # one per path
+        assert tag != box.project_image(str(tmp_path / "other"))
+        assert not box.is_project_image(box.DEFAULT_IMAGE)
+        assert not box.is_project_image("somebody/else:latest")
+        box.use_project_image(project)
+        assert box.image_for(project) == tag
+        assert box.image_for(str(tmp_path / "other")) == box.DEFAULT_IMAGE
+        # Its recipe and its list are in a directory of its own.
+        assert box.dockerfile_path(tag).startswith(box.projects_dir())
+        assert box.packages_file(tag) != box.packages_file()
+        box.use_project_image(project, False)
+        assert box.image_for(project) == box.DEFAULT_IMAGE
+
+    def test_branching_off_is_a_second_name_where_that_is_enough(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds = self.quiet(sticky, monkeypatch)
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+        box.set_packages(["cmake"])
+        ran = self.engine(box, monkeypatch, label="cmake")
+        assert cmds.settle_image(project, box.PODMAN,
+                                 self.answer(own="project")) == ""
+        assert ["podman", "tag", box.DEFAULT_IMAGE, tag] in ran
+        assert not [c for c in ran if c[1] == "build"]
+        # It starts as what the shared one is: its list and its recipe,
+        # copied, and the shared ones still there.
+        assert box.image_for(project) == tag
+        assert box.packages(tag) == ["cmake"] == box.packages()
+        with open(box.dockerfile_path(tag), encoding="utf-8") as fh:
+            assert fh.read() == box.DOCKERFILE
+        assert box.project_images() == [(project, tag, True)]
+
+    def test_branching_off_builds_where_the_shared_image_cannot_be_taken(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds = self.quiet(sticky, monkeypatch)
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+        box.set_packages(["cmake"])
+        # The list is ahead of the image: approved, and not in it.
+        ran = self.engine(box, monkeypatch, label="")
+        assert cmds.settle_image(project, box.PODMAN,
+                                 self.answer(own="project")) == ""
+        assert not [c for c in ran if c[1] == "tag"]
+        (build,) = [c for c in ran if c[1] == "build"]
+        assert build[build.index("-t") + 1] == tag
+        assert build[build.index("-f") + 1] == box.dockerfile_path(tag)
+        assert "PACKAGES=cmake" in build
+        assert box.image_for(project) == tag
+        # No shared image at all is the same answer, for another project.
+        other = str(tmp_path / "other")
+        ran = self.engine(box, monkeypatch, built=())
+        assert cmds.settle_image(other, box.PODMAN,
+                                 self.answer(own="project")) == ""
+        assert [c[1] for c in ran if c[1] in ("tag", "build")] == ["build"]
+        # And a package in the same answer is a build with it, in the
+        # project's image alone.
+        third = str(tmp_path / "third")
+        ran = self.engine(box, monkeypatch, label="cmake")
+        assert cmds.settle_image(third, box.PODMAN, self.answer(
+            own="project", packages=["gdb"])) == ""
+        (build,) = [c for c in ran if c[1] == "build"]
+        assert "PACKAGES=cmake gdb" in build
+        assert box.packages(box.project_image(third)) == ["cmake", "gdb"]
+        assert box.packages() == ["cmake"]
+
+    def test_nothing_is_written_down_when_the_image_was_not_made(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds = self.quiet(sticky, monkeypatch)
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+        self.engine(box, monkeypatch, built=(), fails=("build",))
+        problem = cmds.settle_image(project, box.PODMAN,
+                                    self.answer(own="project"))
+        assert "build failed" in problem
+        assert f"--build podman --sandbox-image {tag}" in problem
+        assert box.image_for(project) == box.DEFAULT_IMAGE
+        assert not os.path.exists(box.packages_file(tag))
+        assert box.project_images() == []
+        # A name that would not go on is a build, not a refusal.
+        ran = self.engine(box, monkeypatch, fails=("tag",))
+        assert cmds.settle_image(project, box.PODMAN,
+                                 self.answer(own="project")) == ""
+        assert [c[1] for c in ran if c[1] in ("tag", "build")] == [
+            "tag", "build"]
+
+    def test_a_branched_project_builds_only_its_own_image(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds = self.quiet(sticky, monkeypatch)
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+        box.set_packages(["cmake"])
+        self.engine(box, monkeypatch, label="cmake")
+        cmds.settle_image(project, box.PODMAN, self.answer(own="project"))
+        # The project's recipe is its own from here on.
+        with open(box.dockerfile_path(tag), "a", encoding="utf-8") as fh:
+            fh.write("# mine\n")
+        ran = self.engine(box, monkeypatch, built=(box.DEFAULT_IMAGE, tag),
+                          label="cmake")
+        assert cmds.settle_image(project, box.PODMAN, self.answer(
+            packages=["gdb"], packages_removed=["cmake"])) == ""
+        (build,) = [c for c in ran if c[1] == "build"]
+        assert build[build.index("-t") + 1] == tag
+        assert build[build.index("-f") + 1] == box.dockerfile_path(tag)
+        assert "PACKAGES=gdb" in build
+        assert box.packages(tag) == ["gdb"]
+        assert box.packages() == ["cmake"], "the shared list is as it was"
+        with open(box.dockerfile_path(), encoding="utf-8") as fh:
+            assert "# mine" not in fh.read()
+        # The rows of the review are the project's, and say so.
+        rows = box.package_items([], False, ["gdb"], tag)
+        assert [(r["group"], r["label"]) for r in rows] == [
+            ("project-specific environment image: installed on request",
+             "gdb"),
+            ("project-specific environment image",
+             "build the project-specific environment image again")]
+        # A build that fails leaves the project's list as it was.
+        self.engine(box, monkeypatch, built=(tag,), fails=("build",))
+        assert cmds.settle_image(project, box.PODMAN,
+                                 self.answer(packages=["ninja-build"]))
+        assert box.packages(tag) == ["gdb"]
+
+    def test_a_shared_build_leaves_the_project_alone(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds = self.quiet(sticky, monkeypatch)
+        project, other = str(tmp_path / "proj"), str(tmp_path / "other")
+        tag = box.project_image(project)
+        self.engine(box, monkeypatch)
+        cmds.settle_image(project, box.PODMAN, self.answer(own="project"))
+        with open(box.dockerfile_path(tag), "a", encoding="utf-8") as fh:
+            fh.write("# mine\n")
+        ran = self.engine(box, monkeypatch, built=(box.DEFAULT_IMAGE, tag))
+        assert cmds.settle_image(other, box.PODMAN,
+                                 self.answer(packages=["cmake"])) == ""
+        (build,) = [c for c in ran if c[1] == "build"]
+        assert build[build.index("-t") + 1] == box.DEFAULT_IMAGE
+        assert build[build.index("-f") + 1] == box.dockerfile_path()
+        assert box.packages() == ["cmake"] and box.packages(tag) == []
+        with open(box.dockerfile_path(tag), encoding="utf-8") as fh:
+            assert fh.read().endswith("# mine\n")
+        assert box.image_for(project) == tag
+        assert box.image_for(other) == box.DEFAULT_IMAGE
+
+    def test_an_image_a_name_is_still_on_is_not_swept(
+            self, sticky, box, tmp_path, monkeypatch):
+        """The image a build replaced is deleted by its id - and an id
+        with one name left on it is deleted name and all. The name may be
+        a project's, put there by branching off."""
+        swept = []
+        ids = iter(["old", "new", "old", "new"])
+        monkeypatch.setattr(box, "image_id", lambda image, cli: next(ids))
+        monkeypatch.setattr(box, "sweep_images",
+                            lambda cli, also="": swept.append(also))
+        named = ['["localhost/sticky-agent-0123456789ab:latest"]', "[]"]
+        monkeypatch.setattr(box, "host_base", lambda: "")
+        monkeypatch.setattr(
+            box.subprocess, "run", lambda command, **kw:
+            argparse.Namespace(returncode=0, stderr="", stdout=named.pop(0)
+                               if "inspect" in command else ""))
+        assert box.build_image(cli="podman") == ""
+        assert "old" not in swept
+        assert box.build_image(cli="podman") == ""
+        assert "old" in swept
+
+    def test_switching_back_is_offered_only_to_a_branched_project(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        cmds = self.quiet(sticky, monkeypatch)
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+
+        def shown(items):
+            monkeypatch.setattr(cmds, "prompt_line", lambda prompt,
+                                initial="": ("save", "n"))
+            cmds.checklist("t", "", [dict(i) for i in items])
+            return capsys.readouterr().out
+
+        (row,) = box.own_items(project)
+        assert row["to"] == "project" and not row["on"]
+        assert row["label"] == ("give this project a project-specific "
+                                "environment image")
+        assert "shared environment image" in row["note"]
+        said = shown([row])
+        assert "  o  tick or untick: a project-specific environment " \
+               "image for this project (row 1)" in said
+        assert "back to the shared" not in said
+        assert "  s  " not in said
+        # Asked for by the agent, it is ticked and among what was asked.
+        (asked,) = box.own_items(project, True)
+        assert asked["on"] and asked["group"].endswith("asked for")
+        done = cmds.apply_items(project, [asked], set())
+        assert not done["own"] and done["refused"] == [asked["label"]]
+        done = cmds.apply_items(project, [row], {1})
+        assert done["own"] == "project"
+        self.engine(box, monkeypatch)
+        assert cmds.settle_image(project, box.PODMAN, done) == ""
+        # Branched: the one row is the way back, under its own letter.
+        (row,) = box.own_items(project, True)
+        assert row["to"] == "shared" and not row["on"]
+        assert row["label"] == "back to the shared environment image"
+        said = shown([row])
+        assert "  s  tick or untick: back to the shared environment " \
+               "image (row 1)" in said
+        assert "  o  " not in said
+        # By its letter or by its number.
+        for typed in ("s", "1"):
+            answers = [typed, "y"]
+            monkeypatch.setattr(cmds, "prompt_line", lambda prompt,
+                                initial="", answers=answers:
+                                ("save", answers.pop(0)))
+            assert cmds.checklist("t", "", [dict(row)]) == ("y", {1})
+        capsys.readouterr()
+        # Back: the shared image, and the project's own kept as it was.
+        box.set_packages(["gdb"], tag)
+        items = [*box.package_items(["cmake"], False, ["gdb"], tag), row]
+        done = cmds.apply_items(project, items, {2, 4})
+        assert done["own"] == "shared"
+        assert not done["packages"] and done["refused"] == ["cmake"]
+        ran = self.engine(box, monkeypatch, built=(box.DEFAULT_IMAGE, tag))
+        assert cmds.settle_image(project, box.PODMAN, done) == ""
+        assert not [c for c in ran if c[1] in ("build", "rmi", "tag")]
+        assert box.image_for(project) == box.DEFAULT_IMAGE
+        assert box.packages(tag) == ["gdb"] and box.packages() == []
+        assert box.project_images() == [(project, tag, False)]
+        text = cmds.outcome_text(done, True)
+        assert "back on the shared environment image" in text
+        # Branching again is the one it had, with nothing built or named.
+        (row,) = box.own_items(project)
+        assert "the one it had before" in row["note"]
+        ran = self.engine(box, monkeypatch, built=(box.DEFAULT_IMAGE, tag))
+        assert cmds.settle_image(project, box.PODMAN,
+                                 self.answer(own="project")) == ""
+        assert not [c for c in ran if c[1] in ("build", "tag")]
+        assert box.image_for(project) == tag
+        assert box.packages(tag) == ["gdb"]
+
+    def test_the_agent_can_ask_for_one(self, sticky, box, tmp_path):
+        home, project = str(tmp_path / "home"), str(tmp_path / "proj")
+        os.makedirs(os.path.join(home, box.REQUESTS))
+        os.makedirs(project)
+        with open(os.path.join(home, box.REQUESTS, "1-1"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{project}\nnot to rebuild the others\n"
+                     "own\timage\n")
+        with open(os.path.join(home, box.REQUESTS, "1-2"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{project}\nto build it\npkg\tcmake\n")
+        first, second = box.requests_for(home, project)
+        assert first["own"] and not first["pkgs"] and not first["rebuild"]
+        assert not second["own"] and second["pkgs"] == ["cmake"]
+        assert '--own-image) list="${list}own\timage' in box.REQUEST_SCRIPT
+        assert "[--own-image]" in box.REQUEST_SCRIPT
+        assert "--own-image" in box.BRIEF
+        assert "shared environment image" in box.BRIEF
+        assert "project-specific environment image" in box.BRIEF
+        text = sticky.commands.outcome_text(
+            {**self.answer(own="project"), "granted": [], "withdrawn": [],
+             "refused": []}, True)
+        assert "now has a project-specific environment image" in text
+
+    def test_every_way_into_a_box_picks_the_projects_image(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds = sticky.commands
+        project = str(tmp_path / "proj")
+        os.makedirs(project)
+        tag = box.project_image(project)
+        box.use_project_image(project)
+        monkeypatch.setattr(cmds, "unavailable", lambda fence: "")
+        monkeypatch.setattr(cmds, "unreachable", lambda *a, **k: "")
+        monkeypatch.setattr(cmds, "image_built", lambda *a, **k: True)
+        asked = []
+        monkeypatch.setattr(cmds, "ensure_image",
+                            lambda image, cli: asked.append(image) or "")
+
+        def args(**fields):
+            return argparse.Namespace(**{
+                "sandbox": "podman", "agent_cmd": None, "sandbox_image": "",
+                "sandbox_arg": [], **fields})
+
+        def image_of(line):
+            return shlex.split(box.split_command(line)[0])[-1]
+
+        # A new tab for the project, and one for another project.
+        line = cmds.fence_tab("claude", project, sticky.CLAUDE, args())
+        assert image_of(line) == tag and asked == [tag]
+        other = cmds.fence_tab("claude", str(tmp_path / "other"),
+                               sticky.CLAUDE, args())
+        assert image_of(other) == box.DEFAULT_IMAGE
+        # An image named on the command line still wins.
+        named = cmds.fence_tab("claude", project, sticky.CLAUDE,
+                               args(sandbox_image="mine:1"))
+        assert image_of(named) == "mine:1"
+        # What is shown before a tab moves in says which image it is.
+        rows = box.reach(box.PODMAN, project, "claude")
+        assert ("image", "the project-specific environment image",
+                f"{tag}, this project's own") in rows
+        assert not [row for row in box.reach(
+            box.PODMAN, str(tmp_path / "other"), "claude")
+            if row[0] == "image"]
+        # A tab that is put back follows its project - onto an image
+        # that is there, and never off one that was named.
+        monkeypatch.setattr(box, "image_built", lambda image, cli: True)
+        assert image_of(box.follow_project(other, project)) == tag
+        assert box.follow_project(named, project) == named
+        assert box.follow_project("claude", project) == "claude"
+        box.use_project_image(project, False)
+        assert image_of(box.follow_project(line, project)) == (
+            box.DEFAULT_IMAGE)
+        assert box.inner_command(box.follow_project(line, project)) == (
+            box.inner_command(line))
+        monkeypatch.setattr(box, "image_built", lambda image, cli: False)
+        assert box.follow_project(line, project) == line
+        # And what would stop a move names the build of that image.
+        monkeypatch.setattr(cmds, "image_built", lambda *a, **k: False)
+        why, unbuilt = cmds.move_blocked(box.PODMAN, tag, "claude",
+                                         project, [])
+        assert unbuilt
+        assert f"sandbox --build podman --sandbox-image {tag}" in why
+
+    def test_a_project_image_is_built_when_a_tab_first_needs_it(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+        ran = self.engine(box, monkeypatch, built=())
+        # Not from the shared recipe under the project's name.
+        assert box.ensure_image(tag, "docker") == f"no such image: {tag}"
+        assert box.branch_recipe(project) == ""
+        box.set_packages(["gdb"], tag)
+        assert box.ensure_image(tag, "docker") == ""
+        (build,) = [c for c in ran if c[1] == "build"]
+        assert build[build.index("-f") + 1] == box.dockerfile_path(tag)
+        assert "PACKAGES=gdb" in build
