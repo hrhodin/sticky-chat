@@ -297,6 +297,12 @@ the images in a directory you name on a local disk with room, and the next
 build fills it; the old store is left for you to delete once no tab runs
 from it. The build's scratch files go beside the store, not in `/var/tmp`.
 
+Most of this happens by itself. Before a build sticky deletes the images
+its earlier builds replaced (only those, by id) and the scratch a dead
+build left; and when the store's disk has under 6 GB free it says so
+before starting and lists this machine's other local disks with room, to
+pick one by number.
+
 ### What commits are signed with
 
 Claude Code ends the commits it writes with `Co-Authored-By: Claude …`,

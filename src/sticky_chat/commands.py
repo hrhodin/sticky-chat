@@ -52,12 +52,14 @@ from .placement import (
     placements,
 )
 from .sandbox import (
+    BUILD_ROOM,
     BWRAP,
     DEFAULT_IMAGE,
     FENCE_NOTES,
     FENCES,
     NETWORK_FS,
     OFF,
+    _same_disk,
     agent_home,
     apply_net,
     asked_for,
@@ -66,7 +68,9 @@ from .sandbox import (
     build_image,
     carry_history,
     default_fence,
+    disk_of,
     dockerfile_path,
+    elsewhere,
     engine_named,
     ensure_image,
     fence_choices,
@@ -105,9 +109,11 @@ from .sandbox import (
     shm_setting,
     split_command,
     stop_gates,
+    store_candidates,
     store_notes,
     store_on_network,
     store_place,
+    store_room,
     store_target,
     suggested_fence,
     try_out,
@@ -2584,6 +2590,50 @@ def mark_fenced(tm: Tmux, pane: str, command: str) -> None:
           "1" if home else "")
 
 
+def make_room(fence, can_ask: bool = True) -> str:
+    """Before a build: if the disk the images are on is nearly full, offer
+    this machine's other disks for them. What stands in the way, or "".
+
+    Asked first and not after, because the build finds out by failing, ten
+    minutes in and forty lines from the bottom. Enter takes the roomiest
+    disk. The old store is left where it is - a tab may be running from it -
+    and named, so that it can be deleted when none is.
+    """
+    if not fence or not fence.keep_id or sys.platform != "linux":
+        return ""
+    root, free = store_room(fence)
+    if free is None or free >= BUILD_ROOM:
+        return ""
+    others = [(path, room) for path, room in store_candidates()
+              if filesystem_of(os.path.dirname(path)) != ""
+              and not _same_disk(path, disk_of(root)
+                                 if os.path.exists(root) else None)]
+    nearly = (f"{fence.cli} keeps its images in {root}, on a disk with "
+              f"{free / 1024 ** 3:.1f} GB free: too little to build in")
+    if not others:
+        return (f"{nearly}. Free some, or name a directory on a local disk "
+                f"with room: sticky-chat sandbox --fix DIR")
+    if not can_ask or not sys.stdin.isatty():
+        return f"{nearly}. " + elsewhere(root)[0].upper() + elsewhere(root)[1:]
+    print(f"\n  {nearly}.\n  Keep them somewhere else on this machine?\n")
+    shown = others[:5]
+    for n, (path, room) in enumerate(shown, 1):
+        print(f"    {n}  {path}  {DIM}{room / 1024 ** 3:.0f} GB free{RESET}")
+    print("    n  leave them, and do not build\n")
+    answer = ask("  which", "/".join(
+        [*(str(n) for n in range(1, len(shown) + 1)), "n"]))
+    if not answer.isdigit() or not 1 <= int(answer) <= len(shown):
+        return f"{nearly}; nothing was built"
+    target = shown[int(answer) - 1][0]
+    problem = move_store(fence, target)
+    if problem:
+        return problem
+    print(f"\n  sticky: {fence.cli} now keeps its images in {target}.\n"
+          f"  The old store, {root}, is not deleted: remove it once no tab "
+          f"runs from it.\n")
+    return ""
+
+
 def offer_store_fix(fence, asked: bool = False) -> str:
     """Before a build: if the engine keeps its images on a network drive,
     where builds fail, offer to keep them on a local disk instead.
@@ -3907,7 +3957,9 @@ def cmd_grant(args) -> int:
                   f"{' '.join(packages()) or 'no extra packages'}\n  "
                   f"this takes a few minutes, and the tab restarts after "
                   f"it\n", flush=True)
-            problem = build_image(DEFAULT_IMAGE, cli, quiet=bool(approve))
+            problem = (make_room(fence_named(fence), not approve)
+                       or build_image(DEFAULT_IMAGE, cli,
+                                      quiet=bool(approve)))
             if problem:
                 set_packages(before)
                 print(f"\n  {problem}\n")
@@ -4125,7 +4177,7 @@ def cmd_sandbox(args) -> int:
             die(why)
         image = args.sandbox_image or DEFAULT_IMAGE
         offer_store_fix(fence)
-        problem = build_image(image, fence.cli)
+        problem = make_room(fence) or build_image(image, fence.cli)
         if problem:
             die(problem)
         print(f"sticky: built {image} for {fence.cli}")

@@ -60,6 +60,11 @@ def box(sticky, monkeypatch):
         found.real_build_scratch = found.build_scratch
     monkeypatch.setattr(found, "build_scratch", lambda fence: "")
     monkeypatch.setattr(found, "disk_full", lambda fence: "")
+    if not hasattr(found, "real_sweep_images"):
+        found.real_sweep_images = found.sweep_images
+        found.real_image_id = found.image_id
+    monkeypatch.setattr(found, "sweep_images", lambda cli, also="": None)
+    monkeypatch.setattr(found, "image_id", lambda image, cli: "")
     return found
 
 
@@ -3490,6 +3495,79 @@ class TestTheJobsOfATab:
         monkeypatch.setattr(box, "filesystem_of", lambda path: "ext4")
         monkeypatch.setenv("TMPDIR", "/somewhere")
         assert box.real_build_scratch(box.PODMAN) == ""
+
+    def test_other_disks_are_found_and_not_listed(
+            self, sticky, box, tmp_path, monkeypatch):
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        big, small, net = (tmp_path / n for n in ("big", "small", "net"))
+        for folder in (big / me, small, net):
+            folder.mkdir(parents=True)
+        table = tmp_path / "mounts"
+        table.write_text(f"/dev/a {big} ext4 rw 0 0\n/dev/b {small} xfs rw "
+                         f"0 0\nsrv:/x {net} nfs4 rw 0 0\ntmpfs /run tmpfs "
+                         f"rw 0 0\n")
+        kinds = {str(big): "ext4", str(small): "xfs", str(net): "nfs4"}
+        monkeypatch.setattr(box, "STORE_HOMES", ())
+        monkeypatch.setattr(box, "filesystem_of", lambda path: next(
+            (kind for at, kind in kinds.items() if box.under(path, at)), ""))
+        disks = {str(big): 1, str(small): 2, str(net): 3}
+        monkeypatch.setattr(box, "disk_of", lambda path: next(
+            dev for at, dev in disks.items() if box.under(str(path), at)))
+        free = {str(big): 600, str(small): 2, str(net): 900}
+        monkeypatch.setattr(box.shutil, "disk_usage", lambda path: next(
+            argparse.Namespace(free=gb * 1024 ** 3)
+            for at, gb in free.items() if box.under(str(path), at)))
+        # Your own directory on the roomy disk; not the full one, and not
+        # the network drive however much room it has.
+        assert box.store_candidates(str(table)) == [
+            (str(big / me / "containers"), 600 * 1024 ** 3)]
+
+    def test_a_replaced_image_is_removed_and_only_that_one(
+            self, sticky, box, tmp_path, monkeypatch):
+        ran = []
+
+        def run(command, **kw):
+            ran.append(command)
+            busy = command[-1] == "in-use"
+            return argparse.Namespace(
+                returncode=1 if busy else 0, stdout="",
+                stderr="image is in use by a container" if busy else "")
+
+        monkeypatch.setattr(box.subprocess, "run", run)
+        box.real_sweep_images("podman", "old-one")
+        box.real_sweep_images("podman", "in-use")
+        box.real_sweep_images("docker")
+        assert [c for c in ran if c[0] == "docker"] == []
+        assert ["podman", "rmi", "old-one"] in ran
+        assert not any("prune" in c for c in ran)
+        # The one a running tab holds is kept on the list for next time.
+        with open(box.stale_file(), encoding="utf-8") as fh:
+            assert fh.read() == "podman in-use\n"
+
+    def test_a_full_disk_is_said_before_the_build_and_offers_others(
+            self, sticky, box, tmp_path, monkeypatch):
+        commands = sticky.commands
+        monkeypatch.setattr(commands.sys, "platform", "linux")
+        old = str(tmp_path / "old")
+        os.makedirs(old)
+        monkeypatch.setattr(commands, "store_room",
+                            lambda fence: (old, 2 * 1024 ** 3))
+        monkeypatch.setattr(commands, "store_candidates", lambda: [
+            ("/big/me/containers", 600 * 1024 ** 3)])
+        monkeypatch.setattr(commands, "filesystem_of", lambda path: "ext4")
+        monkeypatch.setattr(commands, "_same_disk", lambda path, disk: False)
+        monkeypatch.setattr(box, "store_candidates", lambda: [
+            ("/big/me/containers", 600 * 1024 ** 3)])
+        monkeypatch.setattr(box, "_same_disk", lambda path, disk: False)
+        said = commands.make_room(box.PODMAN, can_ask=False)
+        assert "2.0 GB free" in said
+        assert "/big/me/containers (600 GB free)" in said
+        # With room, nothing is said and nothing is asked.
+        monkeypatch.setattr(commands, "store_room",
+                            lambda fence: (old, 50 * 1024 ** 3))
+        assert commands.make_room(box.PODMAN, can_ask=False) == ""
+        assert commands.make_room(box.DOCKER, can_ask=False) == ""
 
     def test_ticking_a_package_is_noted_for_the_build(self, sticky, box):
         items = box.package_items(["ninja-build", "cmake"])

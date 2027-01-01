@@ -1008,6 +1008,8 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
         command += ["--build-arg", f"PACKAGES={' '.join(extra)}"]
     command.append(sandbox_dir())
     fence = engine_named(cli)
+    before = image_id(image, cli)
+    sweep_images(cli)
     scratch = build_scratch(fence) if fence else ""
     env = {**os.environ, "TMPDIR": scratch} if scratch else None
     try:
@@ -1032,6 +1034,8 @@ def build_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
         return "\n".join([f"{cli} build failed", *tail,
                            f"edit {path}, then `sticky-chat sandbox --build "
                            f"{cli}` to try again"])
+    if before and image_id(image, cli) not in ("", before):
+        sweep_images(cli, before)
     return ""
 
 
@@ -1063,17 +1067,39 @@ def disk_full(fence: Fence) -> str:
     """What to do about a build that ran out of room, or "" if the store's
     disk has some. Asked after a failure, because the engine's own words
     for it are forty lines down and name a scratch file."""
-    root, _ = store_place(fence) if fence.keep_id else ("", "")
-    try:
-        free = shutil.disk_usage(root).free if root else None
-    except OSError:
-        free = None
-    if free is None or free > 4 * 1024 ** 3:
+    root, free = store_room(fence) if fence.keep_id else ("", None)
+    if free is None or free > BUILD_ROOM:
         return ""
     return (f"the disk its images are kept on is nearly full "
-            f"({free / 1024 ** 3:.1f} GB free at {root}): name a directory "
-            f"on a local disk with room, `sticky-chat sandbox --fix DIR`, "
-            f"and build again")
+            f"({free / 1024 ** 3:.1f} GB free at {root}): "
+            + elsewhere(root))
+
+
+def elsewhere(root: str) -> str:
+    """Where else the store could go, as the end of a sentence."""
+    try:
+        disk = disk_of(root)
+    except OSError:
+        disk = None
+    others = [(path, free) for path, free in store_candidates()
+              if not _same_disk(path, disk)]
+    if not others:
+        return ("name a directory on a local disk with room, `sticky-chat "
+                "sandbox --fix DIR`, and build again")
+    return ("`sticky-chat sandbox --fix DIR` moves them, and this machine "
+            "has room at " + ", ".join(
+                f"{path} ({free / 1024 ** 3:.0f} GB free)"
+                for path, free in others[:3]))
+
+
+def _same_disk(path: str, disk) -> bool:
+    at = path
+    while at and at != "/" and not os.path.exists(at):
+        at = os.path.dirname(at)
+    try:
+        return disk is not None and disk_of(at) == disk
+    except OSError:
+        return False
 
 
 def ensure_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
@@ -3110,6 +3136,140 @@ def store_place(fence: Fence) -> tuple[str, str]:
 STORE_HOMES = ("/var/tmp", "/tmp")
 
 
+# Filesystems that are a disk in this machine, which is where images
+# belong: not somebody else's (NETWORK_FS) and not memory (tmpfs).
+LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs",
+                      "jfs", "reiserfs", "bcachefs"})
+STORE_ROOM = 8 * 1024 ** 3          # to be offered as a place for the store
+BUILD_ROOM = 6 * 1024 ** 3          # under this, a build is not started
+
+
+def store_candidates(mounts: str = "/proc/mounts") -> list[tuple[str, int]]:
+    """Directories on this machine's own disks where images could be kept,
+    as (path, bytes free), the roomiest first and one per disk.
+
+    Found and not listed, because what a site calls its scratch disk is the
+    site's business: every local filesystem in the kernel's table is looked
+    at, and on each the first of a directory there in your name, the mount
+    itself, and its `tmp` that you can write to. /var/tmp and /tmp speak
+    for the system disk, in that order - /tmp is emptied at boot.
+    """
+    me = pwd.getpwuid(os.getuid()).pw_name
+    places = [(home, os.path.join(home, f"{me}-containers"))
+              for home in STORE_HOMES]
+    try:
+        with open(mounts, encoding="utf-8") as fh:
+            rows = [line.split() for line in fh]
+    except OSError:
+        rows = []
+    for parts in rows:
+        if len(parts) < 3 or parts[2] not in LOCAL_FS:
+            continue
+        at = parts[1].replace("\\040", " ")
+        places += [(os.path.join(at, me), os.path.join(at, me, "containers")),
+                   (at, os.path.join(at, f"{me}-containers")),
+                   (os.path.join(at, "tmp"),
+                    os.path.join(at, "tmp", f"{me}-containers"))]
+    found: dict[int, tuple[str, int]] = {}
+    for base, target in places:
+        try:
+            if not (os.path.isdir(base)
+                    and os.access(base, os.W_OK | os.X_OK)
+                    and filesystem_of(base) in LOCAL_FS):
+                continue
+            disk = disk_of(base)
+            free = shutil.disk_usage(base).free
+        except OSError:
+            continue
+        if disk not in found and free >= STORE_ROOM:
+            found[disk] = (target, free)
+    return sorted(found.values(), key=lambda item: -item[1])
+
+
+def disk_of(path: str) -> int:
+    """Which disk a path is on, as the kernel numbers them."""
+    return os.stat(path).st_dev
+
+
+def store_room(fence: Fence) -> tuple[str, int | None]:
+    """Where this engine's images are, and the bytes free there; None
+    where that cannot be known."""
+    root, _ = store_place(fence)
+    at = root
+    while at and at != "/" and not os.path.exists(at):
+        at = os.path.dirname(at)
+    try:
+        return root, shutil.disk_usage(at).free if at else None
+    except OSError:
+        return root, None
+
+
+def stale_file() -> str:
+    return os.path.join(sandbox_dir(), "stale-images")
+
+
+def sweep_images(cli: str, also: str = "") -> None:
+    """Delete the images a newer build replaced, and scratch a dead build
+    left behind.
+
+    Every build of a day's agents leaves yesterday's image with no name,
+    whole and a few gigabytes, and nothing of the engine's removes it. Only
+    ours, by the id written down when it was replaced: `image prune` would
+    take every unnamed image on the machine, which are not all sticky's. One
+    a running tab still uses is refused by the engine and tried again next
+    time.
+    """
+    try:
+        with open(stale_file(), encoding="utf-8") as fh:
+            held = [line.split() for line in fh if len(line.split()) == 2]
+    except OSError:
+        held = []
+    if also:
+        held.append([cli, also])
+    keep = []
+    for engine, image in held:
+        if engine != cli:
+            keep.append((engine, image))
+            continue
+        try:
+            done = subprocess.run([cli, "rmi", image], capture_output=True,
+                                  text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            keep.append((engine, image))
+            continue
+        gone = "no such image" in (done.stderr or "").lower() \
+            or "image not known" in (done.stderr or "").lower()
+        if done.returncode and not gone:
+            keep.append((engine, image))
+    try:
+        os.makedirs(sandbox_dir(), exist_ok=True)
+        with open(stale_file(), "w", encoding="utf-8") as fh:
+            fh.write("".join(f"{e} {i}\n" for e, i in dict.fromkeys(keep)))
+    except OSError:
+        pass
+    # What a build killed halfway leaves in the engine's scratch place:
+    # ours by owner, and old enough that no build still running wrote it.
+    for folder in glob.glob("/var/tmp/container_images_storage*"):
+        try:
+            about = os.lstat(folder)
+            if about.st_uid == os.getuid() \
+                    and time.time() - about.st_mtime > 2 * 3600:
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def image_id(image: str, cli: str) -> str:
+    try:
+        done = subprocess.run([cli, "image", "inspect", "--format",
+                               "{{.Id}}", image], capture_output=True,
+                              text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    found = (done.stdout or "").strip().splitlines()[-1:] or [""]
+    return "" if done.returncode else found[0].strip()
+
+
 def store_on_network(fence: Fence) -> str:
     """The kind of network filesystem this engine's store is on, or ""."""
     if not fence.keep_id or sys.platform != "linux":
@@ -3120,17 +3280,19 @@ def store_on_network(fence: Fence) -> str:
 
 
 def store_target() -> str:
-    """A local directory to keep images in, or "" if there is none."""
+    """A local directory to keep images in, or "" if there is none: the
+    usual places where they have room, and otherwise the roomiest of this
+    machine's own disks."""
     name = f"{pwd.getpwuid(os.getuid()).pw_name}-containers"
     for home in STORE_HOMES:
         try:
             if (os.path.isdir(home) and os.access(home, os.W_OK)
                     and filesystem_of(home) not in NETWORK_FS
-                    and shutil.disk_usage(home).free > 8 * 1024 ** 3):
+                    and shutil.disk_usage(home).free > STORE_ROOM):
                 return os.path.join(home, name)
         except OSError:
             continue
-    return ""
+    return (store_candidates()[:1] or [("", 0)])[0][0]
 
 
 def move_store(fence: Fence, target: str = "") -> str:
