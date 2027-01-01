@@ -1655,6 +1655,12 @@ def cmd_resume(args) -> int:
     return attach(tm, None, args.client)
 
 
+def reading_time(message: str) -> int:
+    """Milliseconds a message stays on tmux's message line: four seconds
+    at the least, longer by its length, half a minute at the most."""
+    return max(4000, min(30000, 1500 + 70 * len(message)))
+
+
 def said_log() -> str:
     return os.path.join(STATE_HOME, "messages.log")
 
@@ -1693,8 +1699,11 @@ def tell(tm: Tmux, client: str | None, message: str) -> None:
     if client:
         # `#` doubled, because tmux reads a message as a format and what is
         # said here often has a path in it - sometimes one an agent chose.
-        tm.ok("display-message", "-c", client,
-              f"sticky: {message}".replace("#", "##"))
+        # Shown for as long as it takes to read: tmux's own time for a
+        # message is under a second, which is enough for "copied" and not
+        # for a sentence that says what to do next. A key still clears it.
+        tm.ok("display-message", "-d", str(reading_time(message)),
+              "-c", client, f"sticky: {message}".replace("#", "##"))
     else:
         print(f"sticky: {message}", file=sys.stderr)
 
