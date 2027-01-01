@@ -3440,6 +3440,23 @@ class TestTheJobsOfATab:
         assert "cmake libssl-dev" in problem and "ARG PACKAGES" in problem
         assert len(ran) == 1
 
+    def test_the_build_alone_can_be_asked_for(self, sticky, box, tmp_path):
+        home, project = str(tmp_path / "home"), str(tmp_path / "proj")
+        os.makedirs(os.path.join(home, box.REQUESTS))
+        os.makedirs(project)
+        with open(os.path.join(home, box.REQUESTS, "1-1"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{project}\nfor the compiler\nrebuild\timage\n")
+        (request,) = box.requests_for(home, project)
+        assert request["rebuild"] and not request["pkgs"]
+        (row,) = box.package_items([], True)
+        assert row["kind"] == "rebuild" and not row["held"]
+        done = sticky.commands.apply_items("/proj", [row], {1})
+        assert done["rebuild"] and not done["packages"]
+        assert "built again" in sticky.commands.outcome_text(done, True)
+        done = sticky.commands.apply_items("/proj", [row], set())
+        assert not done["rebuild"] and done["refused"]
+
     def test_ticking_a_package_is_noted_for_the_build(self, sticky, box):
         items = box.package_items(["ninja-build", "cmake"])
         done = sticky.commands.apply_items("/proj", items, {1})

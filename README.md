@@ -272,7 +272,8 @@ needs more asks for Debian packages by name, the way it asks for a path:
 `C-g G` review as rows of their own; ticked and applied, the image is
 rebuilt with them (a few minutes, shown in the pane) and the tab restarts.
 The list is one per machine, in `~/.sticky/sandbox/packages`, because
-there is one image; unticking a row there takes the package out again. A
+there is one image; unticking a row there takes the package out again. `sticky-request --rebuild`
+asks for the build alone, for what a newer sticky-chat puts in the image. A
 Dockerfile you have edited yourself is not touched: the build says which
 lines it needs. A namespace tab runs the machine's own programs, so there
 is nothing to add to.

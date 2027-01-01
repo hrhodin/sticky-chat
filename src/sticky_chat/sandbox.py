@@ -886,9 +886,11 @@ def set_packages(names: list[str]) -> None:
     os.replace(packages_file() + ".new", packages_file())
 
 
-def package_items(asked: list | tuple = ()) -> list[dict]:
+def package_items(asked: list | tuple = (),
+                  rebuild: bool = False) -> list[dict]:
     """The image's extra packages as rows for the checklist: what is in it
-    on request, ticked, and what is asked for now."""
+    on request, ticked, and what is asked for now - which may be only that
+    it is built again, to have what a newer recipe or a newer agent has."""
     def row(group, name, held):
         return {"group": group, "label": name, "kind": "pkg",
                 "mode": "install", "note": "" if held
@@ -900,7 +902,9 @@ def package_items(asked: list | tuple = ()) -> list[dict]:
              for name in have]
             + [row("image: asked for", name, False)
                for name in dict.fromkeys(asked)
-               if valid_package(name) and name not in have])
+               if valid_package(name) and name not in have]
+            + ([{**row("image: asked for", "build the image again", False),
+                 "kind": "rebuild", "mode": "rebuild"}] if rebuild else []))
 
 
 def image_built(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli) -> bool:
@@ -1794,6 +1798,8 @@ while [ $# -gt 0 ]; do
 " ;;
     --shm) shift; list="${list}shm	$1
 " ;;
+    --rebuild) list="${list}rebuild	image
+" ;;
     /*) list="$list$mode	$1
 " ;;
     *) why="$*"; break ;;
@@ -1801,7 +1807,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ -z "$list" ]; then
-  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--shm SIZE] [--why reason]" >&2
+  echo "usage: sticky-request [--write] /absolute/path ... [--net HOST] [--repo HOST/OWNER/NAME] [--repo-write HOST/OWNER/NAME] [--push-ref HOST/OWNER/NAME:REF] [--push-all HOST/OWNER/NAME] [--pkg PACKAGE] [--shm SIZE] [--rebuild] [--why reason]" >&2
   exit 2
 fi
 dir="$HOME/%s"
@@ -1866,7 +1872,9 @@ name:
     {command} --pkg cmake --pkg libssl-dev --why the reason
 
 If the user allows it the image is rebuilt with it, which takes a few
-minutes, and this tab restarts as for a path.
+minutes, and this tab restarts as for a path. `{command} --rebuild` asks
+for the rebuild alone: for what a newer sticky-chat puts in the image, or
+a newer version of yourself.
 
 A container's shared memory (/dev/shm) is limited - `df -h /dev/shm` says
 to what. If data-loader workers die with "bus error" or "no space left on
@@ -2038,9 +2046,12 @@ def requests_for(home: str, project: str) -> list[dict]:
         if len(rows) < 3 or not (under(rows[0], here)
                                  or under(os.path.realpath(rows[0]), real)):
             continue
-        items, net, pkgs, shm = [], [], [], ""
+        items, net, pkgs, shm, rebuild = [], [], [], "", False
         for row in rows[2:]:
             mode, tab, path = row.partition("\t")
+            if tab and mode == "rebuild":
+                rebuild = True
+                continue
             if tab and mode == "shm":
                 if valid_shm(path.strip().lower()):
                     shm = path.strip().lower()
@@ -2061,12 +2072,13 @@ def requests_for(home: str, project: str) -> list[dict]:
             if (tab and mode in ("read", "write") and path.startswith("/")
                     and path.isprintable()):
                 items.append((os.path.normpath(path), mode == "write"))
-        if items or net or pkgs or shm:
+        if items or net or pkgs or shm or rebuild:
             found.append({"file": os.path.join(folder, name),
                           "why": plain(rows[1].strip()),
                           "items": items[:REQUEST_PATHS],
                           "net": net[:REQUEST_PATHS],
-                          "pkgs": pkgs[:REQUEST_PATHS], "shm": shm})
+                          "pkgs": pkgs[:REQUEST_PATHS], "shm": shm,
+                          "rebuild": rebuild})
     return found
 
 

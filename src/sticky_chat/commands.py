@@ -3671,9 +3671,15 @@ def apply_items(project: str, items: list[dict], checked: set,
     """
     done = {"granted": [], "withdrawn": [], "refused": [], "problem": "",
             "net": [], "net_withdrawn": [], "packages": [],
-            "packages_removed": [], "shm": ""}
+            "packages_removed": [], "shm": "", "rebuild": False}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
+        if item.get("kind") == "rebuild":
+            if ticked:
+                done["rebuild"] = True
+            else:
+                done["refused"].append(item["label"])
+            continue
         if item.get("kind") == "shm":
             if ticked and not item["held"]:
                 done["shm"] = item["size"]
@@ -3750,6 +3756,8 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
         parts.append("Shared memory (/dev/shm) is now "
                      + ("the default" if done["shm"] == "default"
                         else "up to " + done["shm"]) + ".")
+    if done.get("rebuild"):
+        parts.append("The image was built again.")
     if done.get("packages"):
         parts.append("Installed in the image: "
                      + some(done["packages"]) + ".")
@@ -3881,7 +3889,8 @@ def cmd_grant(args) -> int:
         if done["problem"]:
             say(done["problem"])
             return 1
-        rebuilt = bool(done["packages"] or done["packages_removed"])
+        rebuilt = bool(done["packages"] or done["packages_removed"]
+                       or done["rebuild"])
         if rebuilt:
             # The list first, because the build reads it; put back if the
             # build fails, so that a name apt does not know is not tried
@@ -3933,6 +3942,8 @@ def cmd_grant(args) -> int:
         if done["shm"]:
             parts.append("shared memory is " + ("the default again"
                          if done["shm"] == "default" else done["shm"]))
+        if done["rebuild"]:
+            parts.append("the image was built again")
         if done["packages"]:
             parts.append("the image now has " + ", ".join(done["packages"]))
         if done["packages_removed"]:
@@ -3960,7 +3971,8 @@ def cmd_grant(args) -> int:
                           if request.get("shm")), "")
         if boxed:
             items += shm_items(asked_shm)
-            items += package_items(asked_pkgs)
+            items += package_items(asked_pkgs, any(
+                request.get("rebuild") for request in waiting))
         elif asked_pkgs:
             # A namespace runs this machine's own programs, and a tab on
             # the host is the host: there is no image to add anything to.
@@ -4024,7 +4036,8 @@ def cmd_grant(args) -> int:
                 + (" Network rows take effect at once." if gate else "")
                 + (" A package rebuilds the image first, for every fenced "
                    "tab on this machine, which takes a few minutes."
-                   if any(i.get("kind") == "pkg" for i in items) else "")
+                   if any(i.get("kind") in ("pkg", "rebuild")
+                          and not i["held"] for i in items) else "")
                 if fenced else "",
                 "A change to paths restarts this tab and stops what the "
                 "agent started in it." + running if fenced else "",
