@@ -256,7 +256,11 @@ to a file and ignores the hangup.
 
 Everything that restarts a tab asks first when that list is not empty:
 `C-g B` and `C-g b` show it and want a `y`, and the permissions screen
-says how many jobs a change to paths would stop. A container started
+says how many jobs a change to paths would stop. `C-g B` asks every time,
+jobs or none, because it also says what you are agreeing to: the folders
+the tab will reach in the box and whether it may write to them, the hosts
+and repositories its network is held to (or that the network is not
+fenced), a GPU that is passed in, and what stays out of reach. A container started
 before this existed cannot be told from another one of the same project;
 restart that tab once.
 

@@ -2271,6 +2271,60 @@ def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
     return items
 
 
+def reach(fence: Fence, project: str, agent_name: str) -> list[tuple]:
+    """What a tab of `agent_name` on `project` is let reach behind `fence`,
+    as (heading, what, how) rows: said before a tab is moved in, so that yes
+    is said to a list and not to a word.
+
+    Read off the same places the command line is composed from - the
+    project, the agent's home, the project's grants, the gate's list - and
+    writing nothing: a list that does not exist yet is shown as what it
+    would be started with.
+    """
+    rows = [("folders", os.path.abspath(project), "read and write"),
+            ("folders", "a home of its own, not yours",
+             "kept in " + agent_home(agent_name).replace(
+                 os.path.expanduser("~"), "~", 1))]
+    for path, write, _ in granted_rows(project):
+        rows.append(("folders", path,
+                     "read and write" if write else "read only"))
+    if fence is BWRAP:
+        rows.append(("folders", "/usr, /etc and the system's programs",
+                     "read only: this machine's own"))
+    if (fence is BWRAP or fence.cli) and net_on():
+        allow = net_files(net_key(project, agent_name))[0]
+        if os.path.exists(allow):
+            held = netgate.load_allowlist(allow)
+        else:
+            held = {"hosts": list(AGENT_HOSTS.get(agent_name, [])),
+                    "repos": []}
+        for host in held["hosts"]:
+            rows.append(("network", host, "connect"))
+        for repo in held["repos"]:
+            rows.append(("network", f"{repo['host']}/{repo['path']}",
+                         "git fetch and push" if repo.get("write")
+                         else "git fetch"))
+        if not held["hosts"] and not held["repos"]:
+            rows.append(("network", "nothing", ""))
+        rows.append(("network", "everything else", "refused"))
+        rows.append(("not", "your git login and SSH keys",
+                     "the gate adds them, outside"))
+    else:
+        rows.append(("network", "everything",
+                     "not fenced: sticky-chat sandbox --net on fences it"))
+    note = gpu_note(fence) if fence.cli or fence is BWRAP else ""
+    if note:
+        rows.append(("GPU", note, ""))
+    for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                 "ANTHROPIC_AUTH_TOKEN"):
+        if os.environ.get(name):
+            rows.append(("passed in", name, "from your environment"))
+    rows.append(("not", "the rest of your home, other projects, network "
+                        "drives", ""))
+    rows.append(("not", "programs running on this machine", ""))
+    return rows
+
+
 def apply_net(key: str, item: dict, ticked: bool,
               read_only: bool = False) -> str:
     """Make one network row true of the gate's list. What happened to it:

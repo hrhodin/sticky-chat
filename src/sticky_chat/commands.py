@@ -84,6 +84,7 @@ from .sandbox import (
     net_of,
     net_on,
     one_uid,
+    reach,
     refence,
     rejoin,
     remember,
@@ -2776,33 +2777,6 @@ def cmd_refence(args) -> int:
     if not pane or not tm.pane_exists(pane):
         tell(tm, args.client, "no tab here to move")
         return 1
-    if getattr(args, "check", False) or getattr(args, "confirm", False):
-        # The keys ask first when the restart would end something: the
-        # list, in the pane every prompt uses, and a yes typed out.
-        jobs, where = tab_jobs(tm, pane)
-        losing = at_stake(jobs)
-        if losing:
-            go = [self_path(), "refence", "--sandbox", args.sandbox,
-                  "--socket", tm.socket, "--pane", pane]
-            if args.client:
-                go += ["--client", args.client]
-            if getattr(args, "anyway", False):
-                go.append("--anyway")
-            if getattr(args, "again", False):
-                go.append("--again")
-            if getattr(args, "check", False):
-                try:
-                    open_prompt(tm, [*go, "--confirm"], pane, "60%")
-                except RuntimeError as exc:
-                    tell(tm, args.client, f"could not ask: {exc}")
-                return 0
-            print_jobs(losing, where, "This restarts the tab, which stops")
-            outcome, typed = prompt_line(
-                "\n  restart the tab and stop them? y/N> ", "")
-            if outcome != "save" or typed.strip().lower() != "y":
-                return 0
-            tm.ok("run-shell", "-b", " ".join(shell_quote(w) for w in go))
-            return 0
     asked = (getattr(args, "sandbox", "") or "").strip().lower()
     if asked == "default":
         # What `C-g B` says, because the key cannot know which engine this
@@ -2828,6 +2802,47 @@ def cmd_refence(args) -> int:
              if want is OFF else "this tab is already in a namespace"
              if want is BWRAP else f"this tab is already in a {want.name} box")
         return 0
+
+
+    if getattr(args, "check", False) or getattr(args, "confirm", False):
+        # The keys ask first, in the pane every prompt uses and with a yes
+        # typed out: when the restart would end something, and always on
+        # the way in, because what a box is let reach is the thing being
+        # agreed to and a key pressed is not a list read.
+        jobs, where = tab_jobs(tm, pane)
+        losing = at_stake(jobs)
+        if losing or want is not OFF:
+            go = [self_path(), "refence", "--sandbox", want.name,
+                  "--socket", tm.socket, "--pane", pane]
+            if args.client:
+                go += ["--client", args.client]
+            if getattr(args, "anyway", False):
+                go.append("--anyway")
+            if getattr(args, "again", False):
+                go.append("--again")
+            if getattr(args, "check", False):
+                try:
+                    open_prompt(tm, [*go, "--confirm"], pane, "70%")
+                except RuntimeError as exc:
+                    tell(tm, args.client, f"could not ask: {exc}")
+                return 0
+            if losing:
+                print_jobs(losing, where, "This restarts the tab, which stops")
+            elif want is not OFF:
+                print(f"\n  {DIM}Nothing of yours is running in this tab: "
+                      f"the restart stops only the agent, which resumes."
+                      f"{RESET}")
+            if want is not OFF:
+                print_reach(want, project, agent.name)
+            question = ("move the tab in" if want is not OFF
+                        else "restart the tab")
+            if losing:
+                question += " and stop them"
+            outcome, typed = prompt_line(f"\n  {question}? y/N> ", "")
+            if outcome != "save" or typed.strip().lower() != "y":
+                return 0
+            tm.ok("run-shell", "-b", " ".join(shell_quote(w) for w in go))
+            return 0
 
     image = getattr(args, "sandbox_image", "") or DEFAULT_IMAGE
     extra = list(getattr(args, "sandbox_arg", None) or [])
@@ -3219,6 +3234,41 @@ def print_jobs(jobs: list[dict], where: str,
         room = max(20, wide - 12 - ages - fates)
         print(f"  {job['pid']:>7}  {job['age']:>{ages}}  "
               f"{job['fate']:<{fates}}  {truncate(job['command'], room)}")
+
+
+def print_reach(fence, project: str, agent_name: str) -> None:
+    """What the tab will be let reach behind `fence`, under its headings."""
+    wide = max(40, terminal_width() - 4)
+    rows = reach(fence, project, agent_name)
+    kind = {"bwrap": "namespace"}.get(fence.name, f"{fence.name} box")
+    print(f"\n  {BOLD}In the {kind} this tab can reach{RESET}")
+    names = max(len(head) for head, _, _ in rows if head != "not")
+    hosts = [what for head, what, how in rows
+             if head == "network" and how == "connect"]
+    seen, said = "", False
+    for head, what, how in rows:
+        if head == "not" and seen != "not":
+            print(f"\n  {BOLD}and cannot reach{RESET}")
+        label = "" if head in (seen, "not") else head
+        seen = head
+        if head == "network" and how == "connect":
+            # One wrapped line for the hosts: a default list is ten names,
+            # and ten rows would push the question off a small pane.
+            if said:
+                continue
+            said = True
+            lines = wrap(", ".join(hosts), max(20, wide - names - 4), 8)
+            for n, line in enumerate(lines):
+                print(f"  {(label if not n else ''):<{names}}  {line}")
+            continue
+        text = f"{what}  {DIM}{how}{RESET}" if how else what
+        if head == "not":
+            print(f"  {truncate(text, wide)}")
+            continue
+        print(f"  {label:<{names}}  "
+              f"{truncate(text, max(20, wide - names - 2))}")
+    print(f"\n  {DIM}More is let in afterwards with C-g G, or when the agent "
+          f"asks.{RESET}")
 
 
 def cmd_jobs(args) -> int:

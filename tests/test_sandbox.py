@@ -3327,6 +3327,42 @@ class TestTheJobsOfATab:
                  "fate": "stops"}]
         assert [j["pid"] for j in sticky.commands.at_stake(jobs)] == ["40"]
 
+    def test_the_way_in_says_what_the_box_may_reach(
+            self, sticky, box, tmp_path, monkeypatch):
+        project = str(tmp_path / "proj")
+        os.makedirs(project)
+        seen = str(tmp_path / "data")
+        os.makedirs(seen)
+        box.grant(project, seen)
+        monkeypatch.setattr(box, "net_on", lambda: True)
+        monkeypatch.setattr(box, "gpu_note", lambda fence: "")
+        rows = box.reach(box.DOCKER, project, "claude")
+        assert ("folders", project, "read and write") in rows
+        assert ("folders", seen, "read only") in rows
+        hosts = [what for head, what, how in rows if how == "connect"]
+        assert hosts == list(box.AGENT_HOSTS["claude"])
+        assert ("network", "everything else", "refused") in rows
+        # Asking is not starting: the list is shown, and not written.
+        assert not os.path.exists(
+            box.net_files(box.net_key(project, "claude"))[0])
+        # With the network fence off, that is said and no host is listed.
+        monkeypatch.setattr(box, "net_on", lambda: False)
+        rows = box.reach(box.DOCKER, project, "claude")
+        assert [what for head, what, _ in rows if head == "network"] == [
+            "everything"]
+
+    def test_what_the_box_may_reach_is_printed_under_its_headings(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(box, "net_on", lambda: True)
+        monkeypatch.setattr(box, "gpu_note", lambda fence: "")
+        sticky.commands.print_reach(box.PODMAN, str(tmp_path), "claude")
+        text = capsys.readouterr().out
+        assert "In the podman box this tab can reach" in text
+        assert "api.anthropic.com, claude.ai" in text
+        assert "and cannot reach" in text
+        assert text.index("folders") < text.index("network") \
+            < text.index("and cannot reach")
+
     def test_the_keys_ask_first(self):
         from sticky_chat import config
         with open(config.__file__, encoding="utf-8") as fh:
