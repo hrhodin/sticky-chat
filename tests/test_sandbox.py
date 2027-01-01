@@ -3841,6 +3841,36 @@ class TestTheJobsOfATab:
         out = screen("2", "y").split("\033[2J")[-1]
         assert "JOBS ARE STOPPED" in out and "NOTHING RESTARTS" not in out
 
+    def test_allowing_everything_does_not_build_or_change_image(
+            self, sticky, monkeypatch):
+        cmds = sticky.commands
+        row = {"group": "g", "mode": "m", "note": "", "write": False,
+               "held": False, "missing": False, "on": False}
+        items = [{**row, "kind": "pkg", "label": "cmake", "on": True},
+                 {**row, "kind": "rebuild", "label": "build"},
+                 {**row, "kind": "own", "label": "branch"},
+                 {**row, "kind": "own", "label": "asked", "asked": True}]
+
+        def answer(*typed):
+            typed = list(typed)
+            monkeypatch.setattr(cmds, "prompt_line", lambda prompt,
+                                initial="": ("save", typed.pop(0)))
+            return cmds.checklist("t", "", [dict(i) for i in items])
+
+        # The build goes along with the package; the unasked change of
+        # image is not ticked by `a`, and one that was asked for is.
+        assert answer("a") == ("a", {1, 2, 4})
+        # One ticked by hand stays ticked.
+        assert answer("3", "a") == ("a", {1, 2, 3, 4})
+
+    def test_the_notes_say_what_the_network_fence_does(self, box,
+                                                       monkeypatch):
+        monkeypatch.setattr(box, "net_on", lambda: False)
+        assert box.fence_notes() == box.FENCE_NOTES
+        monkeypatch.setattr(box, "net_on", lambda: True)
+        assert "held to the hosts" in box.fence_notes()[0]
+        assert box.fence_notes()[1:] == box.FENCE_NOTES[1:]
+
     def test_a_build_is_not_closed_by_a_click(self, sticky, monkeypatch):
         cmds = sticky.commands
         set_to = []

@@ -56,7 +56,6 @@ from .sandbox import (
     BUILD_ROOM,
     BWRAP,
     DEFAULT_IMAGE,
-    FENCE_NOTES,
     FENCES,
     NETWORK_FS,
     OFF,
@@ -80,6 +79,7 @@ from .sandbox import (
     ensure_image,
     fence_choices,
     fence_named,
+    fence_notes,
     fenced_by,
     filesystem_of,
     follow_project,
@@ -2405,7 +2405,7 @@ def ask_project(tm: Tmux, source: str | None, given: str | None,
     # what a fence is rather than about the machine - and the one people are
     # caught by is the middle one: "nothing else of yours" includes the share
     # you had mounted.
-    for note in FENCE_NOTES:
+    for note in fence_notes():
         for n, line in enumerate(wrap(note, room - 4, 3)):
             print(f"{DIM}  {' ' if n else chr(0x2022)} {line}{RESET}")
 
@@ -2621,8 +2621,17 @@ def fence_tab(command: str, project: str, agent: Agent, args,
     # image it runs - and neither is a tab whose image is already built.
     unbuilt = (fence.uses_image and not asked
                and not image_built(image, fence.cli))
+    refused = ""
     if fence.uses_image and not image_built(image, fence.cli):
-        offer_store_fix(fence)
+        # An n here is an n to the build: it was said that nothing is
+        # built then, and a build that follows anyway fails besides.
+        refused = offer_store_fix(fence)
+        if refused and asked:
+            die(refused)
+    if refused:
+        print(f"sticky: {refused}, so this tab is not fenced",
+              file=sys.stderr)
+        return refence(command, fence_named("off"), project, agent)
     if unbuilt and ask(f"sticky: {fence.name} has no {image} yet. Build it "
                        f"now? (a few minutes, and a base image to "
                        f"download)", "y/n") != "y":
@@ -3293,10 +3302,14 @@ def move_tab(args) -> int:
         said = f"{agent.short} is back on your machine"
     elif want is BWRAP:
         said = (f"{agent.short} is in a namespace: this project and your "
-                f"toolchain, and none of the rest of your home")
+                f"toolchain, and none of the rest of your home"
+                + (" but what you granted it" if granted(project) else ""))
     else:
+        # What was granted goes in with it, and was on the list just
+        # agreed to: "nothing else" would be untrue of a tab with grants.
         said = (f"{agent.short} is in a {want.name} box: this project and "
-                f"nothing else")
+                + ("what you granted it" if granted(project)
+                   else "nothing else"))
     if not getattr(args, "quiet", False) or stuck:
         tell(tm, args.client, said + left)
     if getattr(args, "say", None):
@@ -4012,7 +4025,14 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
                         checked.add(len(items))
             continue
         if typed == "a":
-            return "a", set(can)
+            # Everything there is to allow - which a build for its own
+            # sake, or a change of image, is not: those are done when they
+            # were asked for or ticked, and not by a key that means "yes
+            # to all of it".
+            apart = {n for n, item in enumerate(items, 1)
+                     if item.get("kind") in ("rebuild", "own")
+                     and not item.get("asked")}
+            return "a", (set(can) - apart) | (checked & apart)
         if typed == "r" and not fresh_writes:
             typed = "y"
         if typed in ("", "y", "r", "n", "q"):
@@ -4373,9 +4393,17 @@ def cmd_grant(args) -> int:
                                    not approve, tm)
             if problem:
                 print(f"\n  {problem}\n")
+                # Not "nothing changed" where something did: paths and
+                # network rows are written down before the build starts.
+                rest = ((" Paths you ticked are written down and apply "
+                         "when the tab next restarts."
+                         if done["granted"] or done["withdrawn"] else "")
+                        + (" Network rows are in effect."
+                           if done["net"] or done["net_withdrawn"] else ""))
                 say(f"the {done['which']} was not "
                     + ("made" if done["own"] == "project" else "rebuilt")
-                    + ", and nothing changed: " + problem.splitlines()[0])
+                    + ", the tab was not restarted, and the request is "
+                      "still waiting: " + problem.splitlines()[0] + rest)
                 if not approve:
                     prompt_line("  Enter closes this> ", "")
                 return 1
@@ -4634,8 +4662,8 @@ def cmd_sandbox(args) -> int:
         if why:
             die(why)
         image = args.sandbox_image or DEFAULT_IMAGE
-        offer_store_fix(fence)
-        problem = (make_room(fence, first=not image_built(image, fence.cli))
+        problem = (offer_store_fix(fence)
+                   or make_room(fence, first=not image_built(image, fence.cli))
                    or build_image(image, fence.cli))
         if problem:
             die(problem)
@@ -4703,12 +4731,17 @@ def cmd_sandbox(args) -> int:
     # is named so that turning a fence on is a line to copy rather than a
     # thing to look up.
     suggested = "" if remembered() else suggested_fence()
+    # What a new tab really gets: with no answer on record that is the
+    # first fence that works here, and not "no sandbox".
     said = (f"default for new tabs: {remembered()}" if remembered() else
-            "no default chosen; new tabs run without a sandbox")
+            f"no default chosen; new tabs use {suggested}, the first that "
+            f"works here" if suggested and suggested != OFF.name else
+            "no default chosen and none available; new tabs run without a "
+            "sandbox")
     print(f"{BOLD}sandbox{RESET}  {DIM}{said}{RESET}")
     if suggested and suggested != OFF.name:
-        print(f"         {DIM}{suggested} is available; to make it the "
-              f"default: sticky-chat sandbox --set {suggested}{RESET}")
+        print(f"         {DIM}to keep it that way, or choose another: "
+              f"sticky-chat sandbox --set {suggested}{RESET}")
     print()
     for fence in FENCES:
         why = unavailable(fence)
@@ -4765,7 +4798,7 @@ def cmd_sandbox(args) -> int:
         for note in [*notes, fence.costs]:
             for line in wrap(note, width, 3) if note else []:
                 print(f"  {'':<8} {DIM}{line}{RESET}")
-    for note in FENCE_NOTES:
+    for note in fence_notes():
         for n, line in enumerate(wrap(note, max(40, terminal_width() - 6), 3)):
             print(f"  {DIM}{' ' if n else chr(0x2022)} {line}{RESET}")
     print(f"\n  images    built from {dockerfile_path()}")

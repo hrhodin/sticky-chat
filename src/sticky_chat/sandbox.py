@@ -456,6 +456,17 @@ def fence_choices() -> str:
                      for fence in FENCES)
 
 
+def fence_notes() -> tuple:
+    """`FENCE_NOTES` as they are true now: the first is about a network
+    nobody restricts, and with the network fence on somebody does."""
+    if not net_on():
+        return FENCE_NOTES
+    return ("a fenced tab's network is held to the hosts and "
+            "repositories on its list (C-g G shows it); a tab without a "
+            "sandbox can send out anything it can read",
+            *FENCE_NOTES[1:])
+
+
 def unavailable(fence: Fence) -> str:
     """Why this fence cannot be used here, or empty if it can.
 
