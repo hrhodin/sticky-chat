@@ -92,6 +92,7 @@ from .sandbox import (
     requests_for,
     revoke,
     runs_in_image,
+    set_attribution,
     set_net,
     settle,
     split_command,
@@ -4026,6 +4027,13 @@ def cmd_sandbox(args) -> int:
               "(C-g G)" if args.net == "on" else
               "sticky: new tabs have an open network; anything the agent "
               "can read it can send anywhere")
+        return 0
+    if getattr(args, "attribution", None) is not None:
+        if not args.attribution.strip():
+            die("--attribution takes your wording, off, or default")
+        print(f"sticky: fenced Claude tabs end their commits with "
+              f"{set_attribution(args.attribution)}; a running tab picks "
+              f"it up when it next restarts")
         return 0
     if getattr(args, "fix", False):
         fence = engine_named("")

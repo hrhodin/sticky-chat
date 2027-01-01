@@ -391,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--net", metavar="on|off",
                    help="whether new container tabs reach the network only "
                         "through an allowlist you approve (default on)")
+    p.add_argument("--attribution", metavar="TEXT",
+                   help="the line fenced Claude tabs end commit messages "
+                        "with, in place of Co-Authored-By (which lists "
+                        "Claude as a co-author): your wording, `off` for "
+                        "none, `default` for Claude Code's own")
     p.add_argument("--fix", action="store_true",
                    help="move a rootless engine's image store off a "
                         "network filesystem, where builds fail")

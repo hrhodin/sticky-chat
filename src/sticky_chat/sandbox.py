@@ -1987,6 +1987,84 @@ def set_net(on: bool) -> None:
         fh.write("on\n" if on else "off\n")
 
 
+def attribution_file() -> str:
+    return os.path.join(sandbox_dir(), "attribution")
+
+
+def attribution() -> str | None:
+    """The line fenced Claude tabs end their commits with, "" for none, or
+    None where nothing was said and Claude Code's own stands."""
+    try:
+        with open(attribution_file(), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def set_attribution(text: str) -> str:
+    """Say what fenced Claude tabs sign their commits with, and what was
+    understood by it. `off` is no line at all and `default` is Claude Code's
+    own `Co-Authored-By`, which a git host lists as a co-author; any other
+    wording is only text in the message."""
+    said = " ".join(text.split())
+    os.makedirs(sandbox_dir(), exist_ok=True)
+    if said.lower() == "default":
+        try:
+            os.unlink(attribution_file())
+        except OSError:
+            pass
+    else:
+        with open(attribution_file(), "w", encoding="utf-8") as fh:
+            fh.write(("" if said.lower() == "off" else said) + "\n")
+    sign_home(agent_home("claude"))
+    now = attribution()
+    return ("Claude Code's own line" if now is None
+            else now or "no line")
+
+
+def sign_home(home: str) -> None:
+    """Carry that choice into the settings of a fenced Claude's home.
+
+    Claude Code writes the line, so Claude Code is what is told: the commit
+    is made in the box, and its message is part of its hash, which is why
+    nothing further out - the git relay least of all - could reword it
+    without every pushed commit becoming a different commit from the one in
+    the repository it came from. Only the one key is ours; the rest of the
+    file is the agent's own and is left as it was.
+    """
+    if os.path.basename(home.rstrip("/")) != "claude":
+        return
+    path = os.path.join(home, ".claude", "settings.json")
+    if not os.path.isdir(home) or not stays_in(home, path):
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            held = json.load(fh)
+    except OSError:
+        held = {}
+    except ValueError:
+        return                          # not ours to repair
+    if not isinstance(held, dict):
+        return
+    want, fresh = attribution(), dict(held)
+    ours = fresh.get("attribution")
+    ours = dict(ours) if isinstance(ours, dict) else {}
+    if want is None:
+        ours.pop("commit", None)
+    else:
+        ours["commit"] = want
+    if ours:
+        fresh["attribution"] = ours
+    else:
+        fresh.pop("attribution", None)
+    if fresh != held:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError:
+            return
+        write_inside(home, path, json.dumps(fresh, indent=2) + "\n")
+
+
 def net_dir() -> str:
     return os.path.join(sandbox_dir(), "netgate")
 
@@ -2957,6 +3035,7 @@ def make_home(command: str) -> None:
         problem = ensure_gate(command)
         if problem:
             print(f"sticky: {problem}", file=sys.stderr)
+        sign_home(home)
         # A note for an agent that reads it from its home is mounted over a
         # file there, and a container engine would make the directory for it
         # as root. Made here instead, and not through a link. Claude Code in

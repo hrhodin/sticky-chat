@@ -264,6 +264,17 @@ fenced), a GPU that is passed in, and what stays out of reach. A container start
 before this existed cannot be told from another one of the same project;
 restart that tab once.
 
+### What commits are signed with
+
+Claude Code ends the commits it writes with `Co-Authored-By: Claude …`,
+which a git host lists as a co-author beside you. For fenced Claude tabs
+`sticky-chat sandbox --attribution "Supported-by: Claude (Anthropic)"`
+puts your wording there instead, which is only text in the message;
+`--attribution off` leaves the line out and `--attribution default` gives
+Claude Code its own back. You are the author either way. It is set in the
+box's own Claude settings, so tabs on the host keep whatever your
+`~/.claude/settings.json` says, and commits already made are not changed.
+
 ### Stopping what a tab is running
 
 `C-g k` stops everything the tab started and nothing the tab is: the test

@@ -3363,6 +3363,41 @@ class TestTheJobsOfATab:
         assert text.index("folders") < text.index("network") \
             < text.index("and cannot reach")
 
+    def test_the_line_commits_end_with_is_yours_to_word(
+            self, sticky, box, tmp_path):
+        import json
+        home = box.agent_home("claude")
+        os.makedirs(os.path.join(home, ".claude"))
+        path = os.path.join(home, ".claude", "settings.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"theme": "dark", "attribution": {"pr": "x"}}, fh)
+        said = box.set_attribution("Supported-by:  Claude (Anthropic)")
+        assert said == "Supported-by: Claude (Anthropic)"
+        with open(path, encoding="utf-8") as fh:
+            held = json.load(fh)
+        # The one key, and nothing else of the agent's own file.
+        assert held == {"theme": "dark", "attribution": {
+            "pr": "x", "commit": "Supported-by: Claude (Anthropic)"}}
+        assert box.set_attribution("off") == "no line"
+        with open(path, encoding="utf-8") as fh:
+            assert json.load(fh)["attribution"]["commit"] == ""
+        assert box.set_attribution("default") == "Claude Code's own line"
+        with open(path, encoding="utf-8") as fh:
+            assert json.load(fh) == {"theme": "dark",
+                                     "attribution": {"pr": "x"}}
+        # A home made later is told when its tab starts; another agent's
+        # home is not Claude Code's to configure.
+        box.set_attribution("Supported-by: Claude")
+        os.unlink(path)
+        box.sign_home(home)
+        with open(path, encoding="utf-8") as fh:
+            assert json.load(fh) == {
+                "attribution": {"commit": "Supported-by: Claude"}}
+        other = box.agent_home("codex")
+        os.makedirs(other)
+        box.sign_home(other)
+        assert not os.path.exists(os.path.join(other, ".claude"))
+
     def test_the_keys_ask_first(self):
         from sticky_chat import config
         with open(config.__file__, encoding="utf-8") as fh:
