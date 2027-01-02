@@ -2803,6 +2803,94 @@ class TestTheAgentIsToldTheOutcome:
         assert said.startswith("What is ticked rebuilds the project-")
         assert cmds.image_words(project, tag, items, set()) == ""
 
+    def test_what_does_not_apply_in_this_tab_is_said_with_its_reason(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds, told, typed, ran = sticky.commands, [], [], []
+        project, data = str(tmp_path / "proj"), str(tmp_path / "data")
+        os.makedirs(project), os.makedirs(data)
+
+        class FakeTmux:
+            socket = "s"
+
+            def __init__(self, socket):
+                pass
+
+            def pane_exists(self, pane):
+                return True
+
+            def option(self, pane, name):
+                return ""
+
+            def ok(self, *words):
+                ran.append(words[-1])
+
+        def request(name, **asked):
+            path = tmp_path / name
+            path.write_text("asked\n")
+            return {"file": str(path), "why": "", "items": [], "net": [],
+                    "pkgs": [], "shm": "", "rebuild": False, "own": False,
+                    **asked}
+
+        waiting = []
+        monkeypatch.setattr(cmds, "Tmux", FakeTmux)
+        monkeypatch.setattr(cmds, "claude_pane", lambda tm, pane: pane)
+        monkeypatch.setattr(cmds, "agent_of", lambda tm, pane: sticky.CLAUDE)
+        monkeypatch.setattr(cmds, "resolve_project",
+                            lambda tm, pane, given: project)
+        monkeypatch.setattr(cmds, "launched_as", lambda tm, pane, agent: "x")
+        # A namespace: the machine's own programs, and here no gate.
+        monkeypatch.setattr(cmds, "fenced_by", lambda command: "bwrap")
+        monkeypatch.setattr(cmds, "net_of", lambda command: "")
+        monkeypatch.setattr(cmds, "requests_for",
+                            lambda home, project: list(waiting))
+        monkeypatch.setattr(cmds, "tell",
+                            lambda tm, client, message: told.append(message))
+        monkeypatch.setattr(cmds, "prefill", lambda tm, pane, text, wait=9:
+                            typed.append(text))
+        monkeypatch.setattr(cmds, "prompt_line", lambda *a, **k: 1 / 0)
+
+        def review(approve=None):
+            del told[:], typed[:], ran[:]
+            return cmds.cmd_grant(argparse.Namespace(
+                socket="s", pane="%1", project=None, client="c", path=None,
+                write=False, revoke=False, ask=False, approve=approve,
+                review=True, links=False, quiet=False, store=None))
+
+        # Shared memory alone: answered there and then, with no question
+        # about a path nobody asked for, and not left waiting.
+        waiting[:] = [request("1", shm="16g")]
+        assert review() == 0
+        (text,) = typed
+        assert "Not applicable in this tab: shared memory is the " \
+               "machine's here" in text
+        assert "Nothing changed and nothing was restarted" in text
+        assert not os.path.exists(waiting[0]["file"])
+        assert told[-1].startswith("nothing to answer: shared memory")
+        # Every part that has no row here has its reason.
+        waiting[:] = [request("2", pkgs=["cmake"], own=True, rebuild=True,
+                              net=[("host", "pypi.org", False)])]
+        assert review() == 0
+        (text,) = typed
+        assert "this tab runs the machine's own programs: there is no " \
+               "image to add cmake to" in text
+        assert "there is none to build again" in text
+        assert "no project-specific environment image to give" in text
+        assert "the network is not restricted in this tab: pypi.org " \
+               "should be reachable as it is" in text
+        # Beside a path that is answered, they are in the same message -
+        # the one the restart delivers.
+        waiting[:] = [request("3", items=[(data, False)], pkgs=["cmake"],
+                              shm="16g")]
+        assert review("y") == 0 and not typed
+        (line,) = ran
+        say = shlex.split(line)
+        say = say[say.index("--say") + 1]
+        assert f"You can now reach: {data} (read-only)." in say
+        assert "Not applicable in this tab: this tab runs the machine's " \
+               "own programs: there is no image to add cmake to" in say
+        assert "shared memory is the machine's here" in say
+        assert not os.path.exists(waiting[0]["file"])
+
     def test_it_is_typed_into_the_box_and_not_sent(self, sticky):
         from sticky_chat.sidebar import prefill
         rule = "\u2500" * 40

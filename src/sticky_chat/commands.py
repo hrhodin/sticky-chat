@@ -4175,7 +4175,7 @@ def apply_items(project: str, items: list[dict], checked: set,
     done = {"granted": [], "withdrawn": [], "refused": [], "problem": "",
             "net": [], "net_withdrawn": [], "packages": [],
             "packages_removed": [], "shm": "", "rebuild": False,
-            "own": ""}
+            "own": "", "inapplicable": []}
     for n, item in enumerate(items, 1):
         ticked = n in checked and not item["missing"]
         if item.get("kind") == "own":
@@ -4299,6 +4299,10 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
                      + some(done["packages_removed"]) + ".")
     if done["refused"]:
         parts.append("Not approved: " + some(done["refused"]) + ".")
+    if done.get("inapplicable"):
+        # Asked for, and no row to answer it with in this kind of tab.
+        parts.append("Not applicable in this tab: "
+                     + "; ".join(done["inapplicable"]) + ".")
     if linked_left:
         parts.append(f"{linked_left} place"
                      f"{'s' if linked_left != 1 else ''} that links inside "
@@ -4601,6 +4605,10 @@ def cmd_grant(args) -> int:
         asked_shm = next((request["shm"] for request in reversed(waiting)
                           if request.get("shm")), "")
         asked_own = any(request.get("own") for request in waiting)
+        asked_rebuild = any(request.get("rebuild") for request in waiting)
+        # What was asked for that means nothing in this kind of tab, each
+        # with its reason: no row can answer it, so the agent is told.
+        skipped: list[str] = []
         image = image_for(project)
         # The engine this tab's image is not there for, if it is not: the
         # tab runs in one it was started on, and would restart on this.
@@ -4610,49 +4618,50 @@ def cmd_grant(args) -> int:
             unbuilt = "" if image_built(image, cli) else cli
             items += shm_items(asked_shm)
             items += package_items(
-                asked_pkgs,
-                any(request.get("rebuild") for request in waiting),
+                asked_pkgs, asked_rebuild,
                 installed_packages(image, fence_named(fence).cli), image)
             # Asked for by a project that already has one is nothing to
             # answer: the row there is the one that switches back.
             items += own_items(project, asked_own)
-        elif asked_pkgs:
+        else:
             # A namespace runs this machine's own programs, and a tab on
-            # the host is the host: there is no image to add anything to.
-            say("packages asked for (" + ", ".join(asked_pkgs) + ") are "
-                "this machine's own in this tab: install them yourself")
-            if not items and not wanted:
-                for request in waiting:
-                    settle(request)
-                if tm and pane:
-                    prefill(tm, pane, "sticky: this tab runs this machine's "
-                            "own programs, so there is no image to add "
-                            + ", ".join(asked_pkgs) + " to. The user has "
-                            "to install it on the machine.", 0)
-                return 0
-        elif asked_own and not items and not wanted:
-            # The same, of the image itself: there is none in this tab
-            # for the project to have one of its own of.
-            for request in waiting:
-                settle(request)
-            say(f"a {PROJECT_NAME} was asked for, and this tab runs in "
-                f"no image")
-            if tm and pane:
-                prefill(tm, pane, "sticky: this tab runs this machine's "
-                        f"own programs and no image, so there is no "
-                        f"{PROJECT_NAME} to give this project.", 0)
-            return 0
+            # the host is the host: there is no image to add anything to,
+            # and no shared memory but the machine's.
+            if asked_pkgs:
+                say("packages asked for (" + ", ".join(asked_pkgs) + ") are "
+                    "this machine's own in this tab: install them yourself")
+                skipped.append(
+                    "this tab runs the machine's own programs: there is no "
+                    "image to add " + ", ".join(asked_pkgs) + " to, and the "
+                    "user has to install it on the machine")
+            if asked_rebuild:
+                skipped.append("this tab runs in no image, so there is "
+                               "none to build again")
+            if asked_own:
+                skipped.append(f"this tab runs in no image, so there is no "
+                               f"{PROJECT_NAME} to give this project")
+            if asked_shm:
+                skipped.append("shared memory is the machine's here, with "
+                               "no limit of sticky's to raise")
         if gate:
             items += net_items(gate, wanted)
-        elif wanted and not items:
+        elif wanted:
+            skipped.append("the network is not restricted in this tab: "
+                           + ", ".join(t for _, t, _ in wanted)
+                           + " should be reachable as it is")
+        answerable = bool(asked_for(waiting) or (gate and wanted) or (
+            boxed and (asked_pkgs or asked_shm or asked_rebuild
+                       or asked_own)))
+        if skipped and not answerable:
+            # Nothing in it that a review could answer: said, and not
+            # left waiting behind a question about something else.
             for request in waiting:
                 settle(request)
-            say("the network is not restricted in this tab")
+            say("nothing to answer: " + "; ".join(skipped))
             if tm and pane:
-                prefill(tm, pane, "sticky: the network is not restricted in "
-                                  "this tab, so there is nothing to approve: "
-                                  + ", ".join(t for _, t, _ in wanted)
-                                  + " should be reachable as it is.", 0)
+                prefill(tm, pane, outcome_text(
+                    {"granted": [], "withdrawn": [], "refused": [],
+                     "inapplicable": skipped}, False), 0)
             return 0
         items = new_first(items)
         if approve:
@@ -4709,6 +4718,7 @@ def cmd_grant(args) -> int:
             checked = {n for n, item in enumerate(items, 1) if item["held"]}
         done = apply_items(project, items, checked, read_only=answer == "r",
                            net=gate)
+        done["inapplicable"] = skipped
         left = len([1 for n, item in enumerate(items, 1)
                     if item["group"] == GROUP_LINKED and n not in checked])
         return finish(done, left if done["granted"] else 0)
