@@ -76,7 +76,6 @@ from .sandbox import (
     dockerfile_path,
     elsewhere,
     engine_named,
-    ensure_image,
     fence_choices,
     fence_named,
     fence_notes,
@@ -2619,42 +2618,49 @@ def fence_tab(command: str, project: str, agent: Agent, args,
     # explicit
     # `--sandbox` is not asked at all - naming a container is asking for the
     # image it runs - and neither is a tab whose image is already built.
-    unbuilt = (fence.uses_image and not asked
-               and not image_built(image, fence.cli))
-    refused = ""
-    if fence.uses_image and not image_built(image, fence.cli):
-        # An n here is an n to the build: it was said that nothing is
-        # built then, and a build that follows anyway fails besides.
-        refused = offer_store_fix(fence)
-        if refused and asked:
-            die(refused)
-    if refused:
-        print(f"sticky: {refused}, so this tab is not fenced",
-              file=sys.stderr)
-        return refence(command, fence_named("off"), project, agent)
-    if unbuilt and ask(f"sticky: {fence.name} has no {image} yet. Build it "
-                       f"now? (a few minutes, and a base image to "
-                       f"download)", "y/n") != "y":
+    unbuilt = fence.uses_image and not image_built(image, fence.cli)
+    if unbuilt and not asked and ask(
+            f"sticky: {fence.name} has no {image} yet. Build it "
+            f"now? (a few minutes, and a base image to "
+            f"download)", "y/n") != "y":
         print(f"sticky: no {image} for {fence.name} yet, so this tab is not "
               f"fenced - `{build_hint(image, fence.name)}` builds "
               f"one", file=sys.stderr)
         return refence(command, fence_named("off"), project, agent)
-    if fence.uses_image:
+    if unbuilt:
         # Only a fence that runs one. There is nothing to build for a
         # namespace, and a first tab that went away for three minutes to
         # build an image it would never run would be hard to forgive.
-        problem = ensure_image(image, fence.cli)
+        if image != DEFAULT_IMAGE and not (
+                is_project_image(image)
+                and os.path.exists(dockerfile_path(image))):
+            # Somebody else's image: building it from our Dockerfile would
+            # produce something that is not what they named, under their
+            # name.
+            die(f"no such image: {image}")
+        problem = build_when_ready(
+            fence, image,
+            saying=f"sticky: building {image} for {fence.cli} - this "
+                   f"happens once per engine, and takes a while")
+        if isinstance(problem, NotBuilt) and not asked:
+            # An n on the way to the build is an n to the build: it was
+            # said that nothing is built then, and the tab opens all the
+            # same. A build that ran and failed is another matter.
+            print(f"sticky: {problem}, so this tab is not fenced",
+                  file=sys.stderr)
+            return refence(command, fence_named("off"), project, agent)
         if problem:
             die(problem)
-        if net_on() and not runs_in_image(image, "python3", cli=fence.cli):
-            # The forwarder that stands in for a network is a Python
-            # script, and without it a tab with no network has no agent.
-            die(f"the network of a container tab is fenced, and {image} "
-                f"has no python3 for the forwarder that takes its place: "
-                f"`sticky-chat sandbox --build {fence.name}` rebuilds it "
-                f"(delete ~/.sticky/sandbox/Dockerfile first if it is an "
-                f"old one), or `sticky-chat sandbox --net off` leaves the "
-                f"network open")
+    if fence.uses_image and net_on() and not runs_in_image(
+            image, "python3", cli=fence.cli):
+        # The forwarder that stands in for a network is a Python
+        # script, and without it a tab with no network has no agent.
+        die(f"the network of a container tab is fenced, and {image} "
+            f"has no python3 for the forwarder that takes its place: "
+            f"`sticky-chat sandbox --build {fence.name}` rebuilds it "
+            f"(delete ~/.sticky/sandbox/Dockerfile first if it is an "
+            f"old one), or `sticky-chat sandbox --net off` leaves the "
+            f"network open")
     return refence(command, fence, project, agent, image, extra)
 
 
@@ -2783,6 +2789,43 @@ def make_room(fence, can_ask: bool = True, first: bool = False) -> str:
           f"  The old store, {root}, is not deleted: remove it once no tab "
           f"runs from it.\n")
     return ""
+
+
+class NotBuilt(str):
+    """Why a build was not started, as against why one failed: an answer
+    that was no, or a store no build can use. A tab nobody asked a fence
+    for opens without one on the first and stops on the second."""
+
+
+def build_when_ready(fence, image: str, can_ask: bool = True,
+                     extra: list[str] | None = None, quiet: bool = False,
+                     tm: Tmux | None = None, saying: str = "") -> str:
+    """Build `image` for `fence`, after what has to be settled before any
+    build: the store mended, then where the images are kept, then
+    `saying` said, then the build. What went wrong, or "" - a `NotBuilt`
+    when it was before the build began.
+
+    Every build goes through here - a tab that is the first to need the
+    image, `sandbox --build`, the prompt `C-g B` opens, an answered
+    request - because each of them is as likely as the next to be the
+    first build on a machine, and what is asked before that one is the
+    same whoever is about to build. The first is when the engine has no
+    image of ours at all: neither the shared one nor the one to be built.
+
+    Without `can_ask` nothing is asked and nothing is written, and a disk
+    too full to build on is still said. `tm` is the server of the prompt
+    this runs in, which is kept open for as long as the build takes.
+    """
+    stay_open(tm)
+    cli = fence.cli
+    first = not (image_built(DEFAULT_IMAGE, cli) or image_built(image, cli))
+    problem = ((offer_store_fix(fence) if can_ask else "")
+               or make_room(fence, can_ask, first=first))
+    if problem:
+        return NotBuilt(problem)
+    if saying:
+        print(saying, flush=True)
+    return build_image(image, cli, quiet=quiet, extra=extra)
 
 
 def offer_store_fix(fence, asked: bool = False) -> str:
@@ -3217,10 +3260,7 @@ def move_tab(args) -> int:
                 outcome, typed = prompt_line("\n  build it now? y/N> ", "")
                 if outcome != "save" or typed.strip().lower() != "y":
                     return 0
-                stay_open(tm)
-                why = (offer_store_fix(want)
-                       or make_room(want, True, first=True)
-                       or build_image(image, want.cli))
+                why = build_when_ready(want, image, tm=tm)
                 if not why:
                     why, _ = move_blocked(want, image, command, project,
                                           extra)
@@ -4360,18 +4400,12 @@ def settle_image(project: str, fence, done: dict, can_ask: bool = True,
     own, cli = done.get("own", ""), fence.cli
 
     def build(image: str, wanted: list[str]) -> str:
-        stay_open(tm)
-        first = not (image_built(DEFAULT_IMAGE, cli)
-                     or image_built(image, cli))
-        problem = ((offer_store_fix(fence) if can_ask else "")
-                   or make_room(fence, can_ask, first=first))
-        if not problem:
-            print(f"\n  {BOLD}building the {image_name(image)} for {cli} "
-                  f"with: {' '.join(wanted) or 'no extra packages'}{RESET}"
-                  f"\n  this takes a few minutes, and the tab restarts "
-                  f"after it\n", flush=True)
-        return problem or build_image(image, cli, quiet=not can_ask,
-                                      extra=wanted)
+        return build_when_ready(
+            fence, image, can_ask, extra=wanted, quiet=not can_ask, tm=tm,
+            saying=f"\n  {BOLD}building the {image_name(image)} for {cli} "
+                   f"with: {' '.join(wanted) or 'no extra packages'}{RESET}"
+                   f"\n  this takes a few minutes, and the tab restarts "
+                   f"after it\n")
 
     if own == "shared":
         # Back onto an image that has to be there to be restarted on. Its
@@ -4809,9 +4843,7 @@ def cmd_sandbox(args) -> int:
         if why:
             die(why)
         image = args.sandbox_image or DEFAULT_IMAGE
-        problem = (offer_store_fix(fence)
-                   or make_room(fence, first=not image_built(image, fence.cli))
-                   or build_image(image, fence.cli))
+        problem = build_when_ready(fence, image)
         if problem:
             die(problem)
         print(f"sticky: built {image} for {fence.cli}")

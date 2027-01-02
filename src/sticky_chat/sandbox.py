@@ -352,7 +352,7 @@ class Fence:
     # arguments, so the default is the one that is right more often.
     follows: int = 1
     # Whether a tab behind this fence runs an image that has to be built
-    # first. The container does, which is what `ensure_image`, the
+    # first. The container does, which is what `build_image`, the
     # Dockerfile and `runs_in_image` are all for; a namespace runs the
     # host's own programs, so there is nothing to build and the question
     # "is the agent in there" is a question about paths instead.
@@ -1438,27 +1438,6 @@ def _same_disk(path: str, disk) -> bool:
         return disk is not None and disk_of(at) == disk
     except OSError:
         return False
-
-
-def ensure_image(image: str = DEFAULT_IMAGE, cli: str = DOCKER.cli,
-                 quiet: bool = False) -> str:
-    """The image, built if this is the first tab to ask for it.
-
-    Once per engine rather than once per machine: a tab that is the first to
-    ask podman for it builds it again, in podman's store, however many times
-    docker has already built the same tag in its own.
-    """
-    if image_built(image, cli):
-        return ""
-    ours = image == DEFAULT_IMAGE or (
-        is_project_image(image) and os.path.exists(dockerfile_path(image)))
-    if not ours:
-        # Somebody else's image: building it from our Dockerfile would
-        # produce something that is not what they named, under their name.
-        return f"no such image: {image}"
-    print(f"sticky: building {image} for {cli} - this happens once per "
-          f"engine, and takes a while")
-    return build_image(image, cli, quiet=quiet)
 
 
 # -------------------------------------------------------- wrapping a command

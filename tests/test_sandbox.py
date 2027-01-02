@@ -318,7 +318,7 @@ class TestTheDefaultFenceAsksBeforeItBuilds:
                             lambda *a, **k: "")
         monkeypatch.setattr(sticky.commands, "image_built",
                             lambda *a, **k: built)
-        monkeypatch.setattr(sticky.commands, "ensure_image",
+        monkeypatch.setattr(sticky.commands, "build_when_ready",
                             lambda *a, **k: done.append("built") or "")
         if answer is not None:
             monkeypatch.setattr(sticky.commands, "ask",
@@ -1735,7 +1735,7 @@ class TestWhichFenceANamespacedTabGets:
         def never(*args, **fields):
             raise AssertionError("a namespace has no image to build")
 
-        monkeypatch.setattr(sticky.commands, "ensure_image", never)
+        monkeypatch.setattr(sticky.commands, "build_when_ready", never)
         monkeypatch.setattr(sticky.commands, "unavailable", lambda fence: "")
         got = sticky.fence_tab("/bin/sh", "/p", sticky.CLAUDE,
                                self.args(sandbox="bwrap"))
@@ -4654,9 +4654,6 @@ class TestAProjectWithAnImageOfItsOwn:
         monkeypatch.setattr(cmds, "unavailable", lambda fence: "")
         monkeypatch.setattr(cmds, "unreachable", lambda *a, **k: "")
         monkeypatch.setattr(cmds, "image_built", lambda *a, **k: True)
-        asked = []
-        monkeypatch.setattr(cmds, "ensure_image",
-                            lambda image, cli: asked.append(image) or "")
 
         def args(**fields):
             return argparse.Namespace(**{
@@ -4668,7 +4665,7 @@ class TestAProjectWithAnImageOfItsOwn:
 
         # A new tab for the project, and one for another project.
         line = cmds.fence_tab("claude", project, sticky.CLAUDE, args())
-        assert image_of(line) == tag and asked == [tag]
+        assert image_of(line) == tag
         other = cmds.fence_tab("claude", str(tmp_path / "other"),
                                sticky.CLAUDE, args())
         assert image_of(other) == box.DEFAULT_IMAGE
@@ -4705,14 +4702,259 @@ class TestAProjectWithAnImageOfItsOwn:
 
     def test_a_project_image_is_built_when_a_tab_first_needs_it(
             self, sticky, box, tmp_path, monkeypatch, capsys):
+        cmds = sticky.commands
         project = str(tmp_path / "proj")
         tag = box.project_image(project)
         ran = self.engine(box, monkeypatch, built=())
+        monkeypatch.setattr(cmds, "unavailable", lambda fence: "")
+        monkeypatch.setattr(cmds, "unreachable", lambda *a, **k: "")
+        args = argparse.Namespace(sandbox="docker", agent_cmd=None,
+                                  sandbox_image=tag, sandbox_arg=[])
         # Not from the shared recipe under the project's name.
-        assert box.ensure_image(tag, "docker") == f"no such image: {tag}"
+        with pytest.raises(SystemExit):
+            cmds.fence_tab("claude", project, sticky.CLAUDE, args)
+        assert f"no such image: {tag}" in capsys.readouterr().err
+        assert not [c for c in ran if c[1] == "build"]
         assert box.branch_recipe(project) == ""
         box.set_packages(["gdb"], tag)
-        assert box.ensure_image(tag, "docker") == ""
+        line = cmds.fence_tab("claude", project, sticky.CLAUDE, args)
+        assert box.fenced_by(line) == "docker"
         (build,) = [c for c in ran if c[1] == "build"]
         assert build[build.index("-f") + 1] == box.dockerfile_path(tag)
         assert "PACKAGES=gdb" in build
+
+
+class TestEveryBuildAsksTheSameThingsFirst:
+    """One way to a build, whoever is about to build.
+
+    There were four - a tab that is the first to need the image, `sandbox
+    --build`, the prompt `C-g B` opens and an answered request - and they
+    had drifted: the first of them never asked where the images go, so a
+    first build from `sticky-chat start` filled whichever disk the engine
+    picked, and each of the others had its own idea of which build is the
+    first. What is asserted is the order, what "first" means, and that a no
+    on the way is a no to the build at every one of them.
+    """
+
+    def args(self, **fields):
+        return argparse.Namespace(**{"sandbox": "", "agent_cmd": None,
+                                     "sandbox_image": "", "sandbox_arg": [],
+                                     **fields})
+
+    def machine(self, sticky, monkeypatch, built=()):
+        """A Linux machine with a rootless podman that works, which has
+        built the images in `built`. What was built since, in order."""
+        cmds = sticky.commands
+        builds = []
+        monkeypatch.setattr(cmds.sys, "platform", "linux")
+        monkeypatch.setattr(cmds, "unavailable", lambda fence: "")
+        monkeypatch.setattr(cmds, "unreachable", lambda *a, **k: "")
+        monkeypatch.setattr(cmds, "image_built",
+                            lambda image, cli: image in built)
+        monkeypatch.setattr(cmds, "build_image",
+                            lambda image, cli, quiet=False, extra=None:
+                            builds.append((image, cli, quiet, extra)) or "")
+        monkeypatch.setattr(cmds, "stay_open", lambda tm: None)
+        monkeypatch.setattr(cmds, "store_on_network", lambda fence: "")
+        monkeypatch.setattr(cmds, "ids_unset", lambda fence: False)
+        monkeypatch.setattr(cmds, "store_room", lambda fence: ("", None))
+        return builds
+
+    def on_a_network_drive(self, sticky, monkeypatch, tmp_path):
+        """A store no build can use, and a question about moving it."""
+        cmds = sticky.commands
+        monkeypatch.setattr(cmds, "store_on_network", lambda fence: "ceph")
+        monkeypatch.setattr(cmds, "store_target",
+                            lambda: str(tmp_path / "store"))
+        monkeypatch.setattr(cmds, "store_place", lambda fence: (
+            str(tmp_path / "home"), str(tmp_path / "storage.conf")))
+        monkeypatch.setattr(cmds, "move_store", lambda *a, **k: 1 / 0)
+
+    def with_room_to_choose(self, sticky, monkeypatch, tmp_path):
+        """A store with room, and another disk it could go to instead."""
+        cmds = sticky.commands
+        old = str(tmp_path / "old")
+        os.makedirs(old, exist_ok=True)
+        monkeypatch.setattr(cmds, "store_room",
+                            lambda fence: (old, 50 * 1024 ** 3))
+        monkeypatch.setattr(cmds, "store_candidates", lambda: [
+            ("/big/me/containers", 600 * 1024 ** 3)])
+        monkeypatch.setattr(cmds, "filesystem_of", lambda path: "ext4")
+        monkeypatch.setattr(cmds, "_same_disk", lambda path, disk: False)
+
+    def test_the_store_then_the_room_then_the_word_then_the_build(
+            self, sticky, box, monkeypatch, capsys):
+        cmds = sticky.commands
+        builds = self.machine(sticky, monkeypatch)
+        order = []
+        monkeypatch.setattr(cmds, "stay_open",
+                            lambda tm: order.append(("open", tm)))
+        monkeypatch.setattr(cmds, "offer_store_fix",
+                            lambda fence: order.append("store") or "")
+        monkeypatch.setattr(cmds, "make_room",
+                            lambda fence, can_ask, first:
+                            order.append(("room", can_ask, first)) or "")
+        assert cmds.build_when_ready(box.PODMAN, "img", extra=["gdb"],
+                                     tm="tm", saying="building") == ""
+        assert order == [("open", "tm"), "store", ("room", True, True)]
+        assert builds == [("img", "podman", False, ["gdb"])]
+        assert capsys.readouterr().out == "building\n"
+        # Where nothing can be asked nothing is written either, and the
+        # room is still looked at: a full disk is said without a tty too.
+        order.clear()
+        assert cmds.build_when_ready(box.PODMAN, "img", can_ask=False,
+                                     quiet=True) == ""
+        assert order == [("open", None), ("room", False, True)]
+        assert builds[-1] == ("img", "podman", True, None)
+        # What stands in the way before the build is said as that, and
+        # nothing is announced or built.
+        del builds[:]
+        monkeypatch.setattr(cmds, "make_room",
+                            lambda fence, can_ask, first: "no room")
+        problem = cmds.build_when_ready(box.PODMAN, "img", saying="building")
+        assert problem == "no room" and isinstance(problem, cmds.NotBuilt)
+        assert not builds and "building" not in capsys.readouterr().out
+        # A build that fails is not that.
+        monkeypatch.setattr(cmds, "make_room", lambda *a, **k: "")
+        monkeypatch.setattr(cmds, "build_image", lambda *a, **k: "it broke")
+        problem = cmds.build_when_ready(box.PODMAN, "img")
+        assert problem == "it broke"
+        assert not isinstance(problem, cmds.NotBuilt)
+
+    def test_the_first_build_is_the_one_with_no_image_of_ours_before_it(
+            self, sticky, box, monkeypatch):
+        cmds = sticky.commands
+        firsts = []
+        monkeypatch.setattr(cmds, "make_room",
+                            lambda fence, can_ask, first:
+                            firsts.append(first) or "")
+        for built in ((), (box.DEFAULT_IMAGE,), ("sticky-proj:1",),
+                      (box.DEFAULT_IMAGE, "sticky-proj:1")):
+            self.machine(sticky, monkeypatch, built=built)
+            assert cmds.build_when_ready(box.PODMAN, "sticky-proj:1") == ""
+        assert firsts == [True, False, False, False]
+
+    def test_n_to_the_store_question_builds_nothing_anywhere(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        cmds = sticky.commands
+        builds = self.machine(sticky, monkeypatch)
+        self.on_a_network_drive(sticky, monkeypatch, tmp_path)
+        asked = []
+
+        def answer(question, choices):
+            asked.append(question)
+            return "y" if "Build it now?" in question else "n"
+
+        monkeypatch.setattr(cmds, "ask", answer)
+        # The function itself.
+        problem = cmds.build_when_ready(box.PODMAN, box.DEFAULT_IMAGE)
+        assert "left as it is" in problem
+        assert isinstance(problem, cmds.NotBuilt)
+        # `sandbox --build`.
+        with pytest.raises(SystemExit):
+            cmds.cmd_sandbox(argparse.Namespace(
+                set=None, build="podman", sandbox_image=None))
+        assert "left as it is" in capsys.readouterr().err
+        # A tab whose fence is the answer on record opens without it, and
+        # says so; one that named the fence does not open.
+        box.remember("podman")
+        assert cmds.fence_tab("claude", "/p", sticky.CLAUDE,
+                              self.args()) == "claude"
+        said = capsys.readouterr().err
+        assert "left as it is" in said and "not fenced" in said
+        with pytest.raises(SystemExit):
+            cmds.fence_tab("claude", "/p", sticky.CLAUDE,
+                           self.args(sandbox="podman"))
+        assert "left as it is" in capsys.readouterr().err
+        # An answered request, which says it and writes nothing down.
+        monkeypatch.setattr(cmds, "packages", lambda *a: [])
+        said = cmds.settle_image("/p", box.PODMAN, {
+            "packages": [], "packages_removed": [], "rebuild": True,
+            "own": ""})
+        assert "left as it is" in said
+        # And the prompt `C-g B` opens, after a y to "build it now?".
+
+        class Fake:
+            socket = "s"
+
+            def __init__(self, socket):
+                pass
+
+            def pane_exists(self, pane):
+                return True
+
+        typed = []
+        monkeypatch.setattr(cmds, "Tmux", Fake)
+        monkeypatch.setattr(cmds, "claude_pane", lambda tm, pane: pane)
+        monkeypatch.setattr(cmds, "agent_of", lambda tm, pane: sticky.CLAUDE)
+        monkeypatch.setattr(cmds, "resolve_project",
+                            lambda tm, pane, project: "/p")
+        monkeypatch.setattr(cmds, "launched_as",
+                            lambda tm, pane, agent: "claude")
+        monkeypatch.setattr(cmds, "tab_jobs", lambda tm, pane: ([], ""))
+        monkeypatch.setattr(cmds, "move_blocked",
+                            lambda *a: ("not built yet", True))
+        monkeypatch.setattr(cmds, "prompt_line", lambda prompt, text, **k:
+                            typed.append(prompt) or ("save", "y"))
+        capsys.readouterr()
+        assert cmds.move_tab(argparse.Namespace(
+            socket="s", pane="%1", client="", project=None,
+            sandbox="podman", confirm=True)) == 0
+        said = " ".join(capsys.readouterr().out.split())
+        assert "cannot move in" in said and "left as it is" in said
+        assert "build it now?" in typed[0] and "Enter closes" in typed[-1]
+        assert not builds
+        assert len([q for q in asked if "set podman up" in q]) == 6
+
+    def test_a_first_tab_is_asked_where_the_images_go_at_a_terminal_only(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        """The build `sticky-chat start` comes to was the one that never
+        asked, and it is as likely as any to be the first on a machine."""
+        cmds = sticky.commands
+        builds = self.machine(sticky, monkeypatch)
+        self.with_room_to_choose(sticky, monkeypatch, tmp_path)
+        asked = []
+        monkeypatch.setattr(cmds, "ask", lambda question, choices:
+                            asked.append(choices) or choices[0])
+        monkeypatch.setattr(cmds.sys.stdin, "isatty", lambda: True)
+        box.remember("podman")
+        line = cmds.fence_tab("claude", "/p", sticky.CLAUDE, self.args())
+        assert asked == ["y/n", "k/1/p/n"]
+        assert box.fenced_by(line) == "podman"
+        assert [b[:2] for b in builds] == [(box.DEFAULT_IMAGE, "podman")]
+        said = capsys.readouterr().out
+        assert said.index("where to keep the images") < said.index(
+            f"sticky: building {box.DEFAULT_IMAGE} for podman")
+        # n there is n to the build, and the tab opens without its fence.
+        monkeypatch.setattr(cmds, "ask", lambda question, choices:
+                            "y" if choices == "y/n" else "n")
+        assert cmds.fence_tab("claude", "/p", sticky.CLAUDE,
+                              self.args()) == "claude"
+        assert "nothing was built, so this tab is not fenced" in (
+            capsys.readouterr().err)
+        assert len(builds) == 1
+        # With no terminal a script is not left waiting at a question: a
+        # fence on record builds nothing, and one that was named builds
+        # without a word asked.
+        monkeypatch.setattr(cmds.sys.stdin, "isatty", lambda: False)
+        monkeypatch.setattr(cmds, "ask", lambda question, choices: "")
+        assert cmds.fence_tab("claude", "/p", sticky.CLAUDE,
+                              self.args()) == "claude"
+        assert len(builds) == 1
+        monkeypatch.setattr(cmds, "ask",
+                            lambda *a: pytest.fail("asked with no tty"))
+        line = cmds.fence_tab("claude", "/p", sticky.CLAUDE,
+                              self.args(sandbox="podman"))
+        assert box.fenced_by(line) == "podman" and len(builds) == 2
+        assert "where to keep" not in capsys.readouterr().out
+        # A disk too full to build on is still said to it, and stops it.
+        monkeypatch.setattr(cmds, "store_room", lambda fence: (
+            str(tmp_path / "old"), 2 * 1024 ** 3))
+        monkeypatch.setattr(box, "store_candidates", lambda: [
+            ("/big/me/containers", 600 * 1024 ** 3)])
+        monkeypatch.setattr(box, "_same_disk", lambda path, disk: False)
+        with pytest.raises(SystemExit):
+            cmds.fence_tab("claude", "/p", sticky.CLAUDE,
+                           self.args(sandbox="podman"))
+        assert "2.0 GB free" in capsys.readouterr().err
+        assert len(builds) == 2

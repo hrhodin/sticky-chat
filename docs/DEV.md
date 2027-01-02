@@ -1481,7 +1481,7 @@ locally, and a client that forwards a signal to its container.
 **Two image stores, one tag.** docker and podman do not share images, so
 `sticky-agent:latest` is two images and "is it built" has an answer per
 engine. Every image function takes the cli being asked - `image_built`,
-`build_image`, `ensure_image`, `runs_in_image` - `sandbox --build [HOW]` fills
+`build_image`, `runs_in_image` - `sandbox --build [HOW]` fills
 one store (`engine_named` resolves "which", defaulting to the fence a new tab
 would open in), and `sandbox` prints the state on each fence's own line. One
 tag and not two because the stores already separate them and a tag names what
@@ -1596,7 +1596,7 @@ composed line and one integration test skips itself everywhere but Linux.
 *not* fence - the network, /usr, the uid - and why there is no
 `--new-session` (setsid would take the pane's controlling terminal with it,
 and Ctrl-C would stop reaching the agent). Three places it is not simply a
-row in the table. `Fence.uses_image` is false, so `ensure_image`,
+row in the table. `Fence.uses_image` is false, so `build_when_ready`,
 `image_built` and `runs_in_image` are skipped and the question "is the agent
 in there" is answered by `unreachable`, which is a path question: the program
 is the host's own, and an agent installed under the home this fence replaces

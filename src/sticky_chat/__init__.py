@@ -207,7 +207,6 @@ from .sandbox import (
     default_fence,
     dockerfile_path,
     engine_named,
-    ensure_image,
     fence_choices,
     fence_named,
     fenced_by,
