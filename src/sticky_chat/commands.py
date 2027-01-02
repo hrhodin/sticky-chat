@@ -2938,6 +2938,8 @@ def hand_over(tm: Tmux, pane: str, args, want) -> int:
         again.append("--again")
     if getattr(args, "say", None):
         again += ["--say", args.say]
+    if getattr(args, "did", None):
+        again += ["--did", args.did]
     if getattr(args, "sandbox_image", None):
         again += ["--sandbox-image", args.sandbox_image]
     for word in getattr(args, "sandbox_arg", None) or []:
@@ -3083,6 +3085,11 @@ def cmd_refence(args) -> int:
              f"the whole of it is in {said_log()}")
         return 0
     return 0 if code and client else code
+
+
+# How much of what an answer did is said on the message line after the
+# restart: a sentence or two, and the rest is on the review next time.
+DID_SHOWN = 220
 
 
 def not_restarted(saying: str, why: str) -> str:
@@ -3329,7 +3336,14 @@ def move_tab(args) -> int:
     engine = was.cli if was and was.cli else ""
     left = (f" - the container it was in would not stop, so it is still "
             f"running: {engine} ps") if stuck and engine else ""
-    if again and fenced_by(command) == want.name:
+    if again and fenced_by(command) == want.name \
+            and getattr(args, "did", None):
+        # Restarted to put an answer into effect: what the answer did is
+        # the thing to read, and the restart is how it came about. Cut
+        # short, because it is one line and a list of paths need not be.
+        said = (f"{agent.short} restarted in its {want.name} fence: "
+                + truncate(args.did, DID_SHOWN))
+    elif again and fenced_by(command) == want.name:
         reach = ", ".join(f"{where} ({'read and write' if write else 'read'})"
                           for where, write in granted(project))
         said = (f"{agent.short} restarted in its {want.name} fence and "
@@ -4464,6 +4478,10 @@ def cmd_grant(args) -> int:
             again += ["--client", client]
         if saying:
             again += ["--say", saying]
+        if done:
+            # What was done, for you: said when the tab is back, in place
+            # of a line that only says it restarted.
+            again += ["--did", done]
         tm.ok("run-shell", "-b", " ".join(shell_quote(w) for w in again))
         return 0
 

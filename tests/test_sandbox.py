@@ -2786,6 +2786,77 @@ class TestTheAgentIsToldTheOutcome:
         assert cmds.cmd_refence(args) == 0
         assert "Why: KeyError: 'agent'." in typed[0][1]
 
+    def test_what_an_answer_did_is_said_to_you_after_the_restart(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds, told, ran = sticky.commands, [], []
+        project, data = str(tmp_path / "proj"), str(tmp_path / "data")
+        os.makedirs(project), os.makedirs(data)
+        line = box.refence("claude", box.DOCKER, project, sticky.CLAUDE)
+
+        class FakeTmux:
+            socket = "s"
+
+            def __init__(self, socket):
+                pass
+
+            def pane_exists(self, pane):
+                return True
+
+            def option(self, pane, name):
+                return ""
+
+            def set_option(self, pane, name, value):
+                pass
+
+            def run(self, *words):
+                return ""
+
+            def ok(self, *words):
+                ran.append(words)
+
+        monkeypatch.setattr(cmds, "Tmux", FakeTmux)
+        monkeypatch.setattr(cmds, "claude_pane", lambda tm, pane: pane)
+        monkeypatch.setattr(cmds, "agent_of", lambda tm, pane: sticky.CLAUDE)
+        monkeypatch.setattr(cmds, "resolve_project",
+                            lambda tm, pane, given: project)
+        monkeypatch.setattr(cmds, "launched_as", lambda tm, pane, agent: line)
+        monkeypatch.setattr(cmds, "tell",
+                            lambda tm, client, message: told.append(message))
+        # The grant hands the summary to the restart it asks tmux for.
+        assert cmds.cmd_grant(argparse.Namespace(
+            socket="s", pane="%1", project=None, client="c", path=data,
+            write=False, revoke=False, ask=False, approve=None,
+            review=False, links=False, quiet=False, store=None)) == 0
+        words = shlex.split(ran[-1][-1])
+        did = words[words.index("--did") + 1]
+        assert did == f"{project} may now reach {data} (read)"
+        # And the restart says it, where it used to say only that it
+        # had restarted.
+        for name in ("move_blocked", "carry_history", "inside_pane", "drain",
+                     "make_home", "mark_fenced", "mark_launch"):
+            monkeypatch.setattr(cmds, name, {
+                "move_blocked": lambda *a: ("", False),
+                "carry_history": lambda *a: (True, ""),
+                "inside_pane": lambda *a: False,
+                "drain": lambda *a: True}.get(name, lambda *a, **k: None))
+        args = argparse.Namespace(
+            socket="s", pane="%1", sandbox="docker", client="c",
+            project=None, again=True, say=None, did=did)
+        shown = cmds.DID_SHOWN
+        monkeypatch.setattr(cmds, "DID_SHOWN", 2000)    # a test's paths
+        assert cmds.move_tab(args) == 0
+        assert told[-1] == (f"Claude restarted in its docker fence: "
+                            f"{project} may now reach {data} (read)")
+        # Cut short when it is long: one line, not a list.
+        monkeypatch.setattr(cmds, "DID_SHOWN", shown)
+        args.did = "may now reach " + ", ".join(["/a/long/path"] * 40)
+        assert cmds.move_tab(args) == 0
+        assert len(told[-1]) < 270 and told[-1].endswith("…")
+        # With nothing handed over it says what the tab reaches, as before.
+        args.did = None
+        assert cmds.move_tab(args) == 0
+        assert f"reaches this project and {data} (read)" in told[-1]
+
     def test_the_review_warns_of_an_image_not_built_for_this_engine(
             self, sticky, box, tmp_path):
         cmds = sticky.commands

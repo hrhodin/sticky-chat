@@ -346,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="move it even if the conversation cannot be carried "
                         "over, which starts a fresh one")
     p.add_argument("--say", help=argparse.SUPPRESS)
+    p.add_argument("--did", help=argparse.SUPPRESS)
     p.add_argument("--check", action="store_true",
                    help="ask first if the tab is running jobs the restart "
                         "would stop")
