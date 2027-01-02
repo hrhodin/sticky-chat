@@ -278,8 +278,9 @@ A rootless podman usually has a range of spare user ids for your account
 service often has none. It works all the same: every file in the image
 becomes yours, and the agent is root inside the box and you, with no more
 rights than you have, outside it. Podman has to be told so in its storage
-file; sticky checks before a build, offers to write that line, and
-`sticky-chat sandbox --fix` does it on its own.
+file; sticky checks before a build and writes that line without asking,
+saying that it did and in which file, and `sticky-chat sandbox --fix` does
+it without a build.
 
 ### Programs the image does not have
 
@@ -933,7 +934,7 @@ building one takes minutes and a base image downloaded — so it asks first,
 and Enter means yes; `n` opens the tab unfenced. Once per engine: docker and podman keep separate image
 stores, so the tag one of them has is not there for the other. It is built
 from `~/.sticky/sandbox/Dockerfile`, written the first time and never
-rewritten afterwards — add the toolchain your projects need to it and run
+rewritten once you have edited it — add the toolchain your projects need to it and run
 `sticky-chat sandbox --build`, or `--build podman` to say which store you
 mean. `sticky-chat sandbox` on its own says what this machine can run, which
 images are built, and where the agent's home is.
@@ -961,11 +962,16 @@ A build that gets through `apt-get install` and then stops at `committing
 container … permission denied` is podman keeping its images in a home that is
 on a network filesystem (NFS, CephFS): it masks every mode there, a package's
 `chmod` fails against the mask, and the layer cannot be read back.
-`sticky-chat sandbox` says so on podman's line, and sticky offers the fix
-before it builds: Enter moves the store to a local disk (`/var/tmp`, else
-`/tmp`). `sticky-chat sandbox --fix` does the same without a build. It
-writes the storage file podman reads, keeps a file that was there as
-`storage.conf.before-sticky`, and deletes nothing. By hand it is:
+`sticky-chat sandbox` says so on podman's line, and sticky asks before it
+builds: Enter moves the store to a local disk (`/var/tmp`, else `/tmp`),
+and `n` leaves it and builds nothing. `sticky-chat sandbox --fix` does the
+same without a build. An account with one user id and a store that is
+already on a local disk is not asked about: the one line it needs is
+written before the build, and said. Either way it writes the storage file
+podman reads. The file that was there the first time is kept as
+`storage.conf.before-sticky`; once that copy exists it is left as it is,
+and a later write replaces `storage.conf` itself, with anything you have
+changed in it since. No image is deleted. By hand it is:
 
 ```sh
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/containers"
@@ -990,11 +996,12 @@ nothing else; `podman image prune` or `docker image prune` clears what it got
 through, and the next build picks up from what is left.
 
 **What is in the image.** Node 22, `git`, `ripgrep`, `curl`, `less`,
-`procps` and `python3`, the agent installed from npm,
+`procps`, `python3` with its headers and `venv`, a C compiler, Claude Code
+and Codex installed from npm,
 and a user account with your own uid and gid so that what it writes into the
 project belongs to you and an agent that refuses to skip permission prompts
 as root will start. About 1 GB on disk. What is *not* in it is your
-project's toolchain: a Python or a Rust project wants its compiler added to
+project's toolchain: a Rust or a Go project wants its compiler added to
 the Dockerfile.
 
 On an Ubuntu or Debian host the image is built on the host's own release
@@ -1101,9 +1108,11 @@ Before anything is killed sticky checks that the fence can be had, that the
 image is built, and that the agent's own program exists inside it — a pane
 respawned on a command that is not there would take the window and the
 sidebar with it. None of those three stop the tab; they leave it running and
-say what to do. Building an image is never done from the key: a keystroke
-should not go quiet for three minutes, so a missing image sends you to
-`sticky-chat sandbox --build`.
+say what to do. The move itself never builds an image: a keystroke should
+not go quiet for three minutes. A missing image is said in the window the
+key opens, with "build it now?"; `y` builds it there, where you can watch,
+and anything else leaves the tab where it is. `sticky-chat sandbox --build`
+is the same build from a shell.
 
 Unboxing takes the container with it, so boxing and unboxing all afternoon
 leaves one container and not a pile of them.
@@ -1308,8 +1317,8 @@ there are the ones you already have, which is the whole reason to want it: a
 container image has to be taught Python, cargo and a JDK once per project,
 and a namespace inherits them. `sticky-chat sandbox` says whether this
 machine can run it, `sticky-chat refence --sandbox bwrap --pane <id>` moves a
-running tab into it — `C-g B` is the container's key and stays the
-container's — and everything else, notes, the sidebar, `resume`, the
+running tab into it — and so does `C-g B`, once `bwrap` is the sandbox you
+have chosen for new tabs — and everything else, notes, the sidebar, `resume`, the
 conversation carried across, works exactly as it does for a container. The
 two fences share the agent's home, so a tab moved from one to the other keeps
 its login and its transcript without copying anything.
@@ -1321,7 +1330,7 @@ composes and not the fence itself. Because of that it is never a default: you
 answer `bwrap` at the prompt, or pass `--sandbox bwrap`, or say
 `sticky-chat sandbox --set bwrap` once — and after that it is remembered like
 any other answer. And it fences less than a container does:
-the network is shared, `/usr` and `/etc` are the host's and readable, the
+`/usr` and `/etc` are the host's and readable, the
 process is you with your uid, and anything bound writable — the project and
 the agent's home — is writable. Also, an agent installed *under* your home,
 which is where npm and Claude's own installer put it, is not inside a fence

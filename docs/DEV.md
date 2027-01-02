@@ -1503,12 +1503,14 @@ both clients forward, and `--rm` clears up - and waits for the pane to be dead
 before respawning over it. `drain` signals the pane's process and so has
 nothing engine-shaped in it.
 
-`C-g B` is bound to `docker` and `C-g b` to `off`; podman is reached from the
-prompt, from `--sandbox podman`, or from `refence --sandbox podman`.
+`C-g B` is bound to `--sandbox default` - the fence chosen for new tabs, or
+with none chosen the first this machine can run - and `C-g b` to `off`; any
+other fence is reached from `refence --sandbox NAME`.
 
-Nothing on the key path builds an image: a keystroke that goes quiet for
-three minutes is a keystroke that looks broken, so a missing image is a
-message naming `sticky-chat sandbox --build`. The three checks that could
+The move itself builds no image: a keystroke that goes quiet for three
+minutes is a keystroke that looks broken. A missing image is said in the
+prompt the key opens (`refence --confirm`), which asks "build it now?" and
+on `y` builds there through `build_when_ready`. The three checks that could
 leave a tab dead - no daemon, no image, no such program in it - all happen
 before anything is killed.
 
