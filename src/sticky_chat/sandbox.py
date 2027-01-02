@@ -932,7 +932,8 @@ def own_items(project: str, asked: bool = False) -> list[dict]:
     return [{**row, "group": f"{PROJECT_NAME}: asked for" if asked
              else PROJECT_NAME, "mode": "branch", "to": "project",
              "label": f"give this project a {PROJECT_NAME}",
-             "note": "(the one it had before; restarts the tab)"
+             "note": "(the one it had before, with the package list it "
+                     "had then; restarts the tab)"
              if kept_image(project) else
              f"(starts as the {SHARED_NAME} is now, then changes apart "
              f"from it; restarts the tab)",

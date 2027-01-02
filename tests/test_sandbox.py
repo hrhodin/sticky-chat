@@ -4255,6 +4255,72 @@ class TestAProjectWithAnImageOfItsOwn:
         assert box.image_for(project) == tag
         assert box.packages(tag) == ["gdb"]
 
+    def test_the_review_names_the_image_the_ticks_would_build(
+            self, sticky, box, tmp_path, monkeypatch, capsys):
+        cmds = sticky.commands
+        project = str(tmp_path / "proj")
+        tag = box.project_image(project)
+        box.set_packages(["cmake"])
+
+        def rows(image, asked=()):
+            return [*box.package_items(asked, False, None, image),
+                    *box.own_items(project)]
+
+        def says(items, *ticked):
+            return cmds.image_words(project, box.image_for(project), items,
+                                    set(ticked))
+
+        # cmake held (1), gdb asked for (2), the build (3), branch (4).
+        items = rows(box.DEFAULT_IMAGE, ["gdb"])
+        assert says(items, 1) == ""
+        said = says(items, 1, 2, 3)
+        assert "rebuilds the shared environment image" in said
+        assert "every fenced tab" in said
+        assert items[2]["label"] == "build the shared environment image again"
+        # A build for its own sake and a held package unticked are builds.
+        assert "rebuilds the shared" in says(items, 1, 3)
+        assert "rebuilds the shared" in says(items)
+        # Beside the row that branches off, it is the project's image.
+        said = says(items, 1, 2, 3, 4)
+        assert "builds a project-specific environment image for this " \
+               "project alone" in said
+        assert "shared environment image is not rebuilt" in said
+        assert "every fenced tab" not in said
+        assert items[2]["label"] == ("build the project-specific "
+                                     "environment image")
+        assert "under a second name" in says(items, 1, 4)
+        # One it had before comes back with its own list, which is said.
+        box.set_packages(["ninja-build"], tag)
+        (row,) = box.own_items(project)
+        assert "the package list it had then" in row["note"]
+        said = says(items, 1, 4)
+        assert "the package list it had then (ninja-build)" in said
+        assert "not the shared list shown here" in said
+        assert "changes that list" not in said
+        assert "changes that list" in says(items, 1, 2, 3, 4)
+        # Branched: the way back builds nothing, and the screen says so.
+        box.use_project_image(project)
+        items = rows(tag, ["gdb"])
+        assert "which only this project's tabs run in" in says(items, 1, 2, 3)
+        said = says(items, 1, 2, 3, 4)
+        assert said.startswith("Switching back to the shared environment "
+                               "image builds nothing: the package and "
+                               "build rows ticked here are not applied.")
+        typed = ["4", "b", "y"]
+        monkeypatch.setattr(cmds, "prompt_line", lambda prompt,
+                            initial="": ("save", typed.pop(0)))
+        answer, checked = cmds.checklist(
+            "t", "", items, "JOBS ARE STOPPED", now=lambda rows, ticks:
+            cmds.image_words(project, tag, rows, ticks))
+        first, second, third = capsys.readouterr().out.split("\033[2J")[1:]
+        assert "rebuilds the project-specific" in " ".join(first.split())
+        assert "builds nothing" in " ".join(second.split())
+        assert "a package change builds the image anyway" not in third
+        assert "nothing is built on the way back to the shared " \
+               "environment image" in third
+        # The build that went along with the package is let go again.
+        assert (answer, checked) == ("y", {1, 2, 4})
+
     def test_the_agent_can_ask_for_one(self, sticky, box, tmp_path):
         home, project = str(tmp_path / "home"), str(tmp_path / "proj")
         os.makedirs(os.path.join(home, box.REQUESTS))

@@ -3878,7 +3878,7 @@ def numbers_in(text: str, top: int) -> set[int] | None:
 def checklist(title: str, why: str, items: list[dict], warning: str = "",
               short_warning: str = "", asked: bool = False,
               add=None, stopped: bool = False,
-              calm: str = "") -> tuple[str, set]:
+              calm: str = "", now=None) -> tuple[str, set]:
     """Show numbered rows with boxes and take one answer: `y`, `a`, `r`,
     `n`, or "" for later - and the numbers ticked when it was given.
 
@@ -3887,6 +3887,11 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
     and unticks; `y` applies what is ticked, `a` ticks everything first, `r`
     applies it read-only, `n` (or Esc, or `q`) changes nothing. `add`, when
     given, is called for `p` and returns rows to put on the list.
+
+    `now`, when given, is called before every screen with the rows and the
+    numbers ticked, and what it returns is said under the warning: for
+    what only the ticks decide, which a warning written before the first
+    screen cannot know. It may reword a row to match them.
 
     Typed and entered rather than a bare keypress, and taken only when it is
     exactly an answer: the screen can open by itself under the hands of
@@ -3914,10 +3919,13 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
     back = bool(own) and items[own - 1].get("to") == "shared"
     while True:
         can = [n for n, item in enumerate(items, 1) if not item["missing"]]
+        # Going back to the shared image builds nothing, and the package
+        # rows ticked with it are not applied: no build goes along then.
+        leaving = back and own in checked
         if build:
-            forced = any(item.get("kind") == "pkg"
-                         and (n in checked) != item["held"]
-                         for n, item in enumerate(items, 1))
+            forced = not leaving and any(
+                item.get("kind") == "pkg" and (n in checked) != item["held"]
+                for n, item in enumerate(items, 1))
             if forced and build not in checked:
                 checked.add(build)
                 along = True
@@ -3949,6 +3957,10 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
         else:
             warn = [f"  {COL_PENDING}{line}{RESET}"
                     for line in wrap(said, width, 4)] if said else []
+            # Lines of its own, so that it is never the part a long
+            # warning is cut short by.
+            warn += [f"  {COL_PENDING}{line}{RESET}" for line in
+                     wrap(now(items, checked) if now else "", width, 3)]
         if stopped:
             warn.append(f"  {COL_PENDING}You stopped the search for links, "
                         f"so there may be more.{RESET}")
@@ -4009,7 +4021,9 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
             start = start + page if start + page < len(items) else 0
             continue
         if typed == "b" and build:
-            if build in checked and along:
+            if leaving:
+                note = f"nothing is built on the way back to the {SHARED_NAME}"
+            elif build in checked and along:
                 note = "a package change builds the image anyway"
             else:
                 checked ^= {build}
@@ -4038,6 +4052,67 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
         if typed in ("", "y", "r", "n", "q"):
             return typed, checked
         note = f"“{typed[:20]}” is not one of the answers above"
+
+
+def image_words(project: str, image: str, items: list[dict],
+                checked: set) -> str:
+    """What the ticks on a review would do to the image `project` runs
+    in, which is `image` now: a sentence for under the warning, or "".
+
+    Asked before every screen, because it is the ticks that decide which
+    image is built and for whom: a package ticked rebuilds the shared
+    environment image for every project on it, and the same package
+    ticked beside the row that branches off builds an image for this
+    project alone. A build ticked for its own sake and a held package
+    unticked are builds too, and are counted here as they are in
+    `settle_image`.
+
+    The build row is reworded to name the image it would build. And a
+    project that had an image of its own before gets that one back with
+    the list it was left with: the package rows on the screen are the
+    shared image's, so the list that comes back is spelled out here.
+    """
+    to, change, build = "", False, None
+    for n, item in enumerate(items, 1):
+        kind, ticked = item.get("kind"), n in checked
+        if kind == "own" and ticked:
+            to = item["to"]
+        elif kind == "rebuild":
+            build, change = item, change or ticked
+        elif kind == "pkg" and ticked != item["held"]:
+            change = True
+    if build:
+        build["label"] = (f"build the {PROJECT_NAME}" if to == "project"
+                          else f"build the {image_name(image)} again")
+    others = (" Only this tab restarts now: other tabs of this project "
+              "pick it up when they next restart.")
+    if to == "shared":
+        return (f"Switching back to the {SHARED_NAME} builds nothing"
+                + (": the package and build rows ticked here are not "
+                   "applied" if change else "") + "." + others)
+    if to == "project" and kept_image(project):
+        had = ", ".join(packages(project_image(project)))
+        return (f"This project gets back the {PROJECT_NAME} it had "
+                f"before, with the package list it had then ("
+                f"{had or 'no extra packages'}) and not the shared list "
+                f"shown here"
+                + ("; what is ticked here changes that list, and the image "
+                   "is built for this project alone, which takes a few "
+                   "minutes" if change else "") + "." + others)
+    if to == "project":
+        return ((f"What is ticked builds a {PROJECT_NAME} for this project "
+                 f"alone, which takes a few minutes; the {SHARED_NAME} is "
+                 f"not rebuilt." if change else
+                 f"This project gets a {PROJECT_NAME}: the {SHARED_NAME} "
+                 f"as it is now under a second name, or a build of a few "
+                 f"minutes where that cannot be had.") + others)
+    if change:
+        return (f"What is ticked rebuilds the {image_name(image)} first, "
+                + ("which only this project's tabs run in"
+                   if is_project_image(image) else
+                   "for every fenced tab on this machine that runs in it")
+                + ", which takes a few minutes.")
+    return ""
 
 
 def apply_items(project: str, items: list[dict], checked: set,
@@ -4476,7 +4551,6 @@ def cmd_grant(args) -> int:
                           if request.get("shm")), "")
         asked_own = any(request.get("own") for request in waiting)
         image = image_for(project)
-        branched_now = is_project_image(image)
         if boxed:
             items += shm_items(asked_shm)
             items += package_items(
@@ -4559,31 +4633,20 @@ def cmd_grant(args) -> int:
                 "it is stopped: running jobs, watchers, scheduled checks."
                 + running
                 + (" Network rows take effect at once." if gate else "")
-                + (f" A package rebuilds the {image_name(image)} first, "
-                   + ("which only this project's tabs run in"
-                      if is_project_image(image) else
-                      "for every fenced tab on this machine that runs in "
-                      "it") + ", which takes a few minutes."
-                   if any((i.get("kind") == "pkg" and not i["held"])
-                          or (i.get("kind") == "rebuild" and i["on"])
-                          for i in items) else "")
-                + ((f" Switching back to the {SHARED_NAME}"
-                    if branched_now else
-                    f" Giving this project a {PROJECT_NAME}")
-                   + " restarts only this tab: other tabs of this project "
-                     "pick it up when they next restart." if boxed else "")
                 if fenced else "",
                 "A change to paths restarts this tab and stops what the "
-                "agent started in it." + running
-                + (" A change of image: this tab now, the project's other "
-                   "tabs at their next restart." if boxed else "")
-                if fenced else "",
+                "agent started in it." + running if fenced else "",
                 asked=bool(waiting), add=typed_path,
                 stopped=plan["stopped"],
                 calm=("What is ticked now does not restart the tab, and "
                       "nothing running in it is stopped"
                       + (": network rows take effect at once." if gate
-                         else ".")) if fenced else "")
+                         else ".")) if fenced else "",
+                # What a tick does to the image, and to which image, is
+                # said for the ticks as they are.
+                now=(lambda rows, ticks: image_words(project, image, rows,
+                                                     ticks))
+                if boxed else None)
         if answer == "":
             return 0
         if answer in ("n", "q"):
