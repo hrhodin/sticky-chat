@@ -3067,6 +3067,14 @@ def cmd_refence(args) -> int:
     except Exception as exc:
         # A fault of sticky's own is the other way to "returned 1", and
         # from a key its traceback goes nowhere at all: kept, and said.
+        if getattr(args, "say", None):
+            try:
+                tm = Tmux(args.socket)
+                prefill(tm, claude_pane(tm, args.pane) or args.pane,
+                        not_restarted(args.say,
+                                      f"{type(exc).__name__}: {exc}"), 0)
+            except Exception:
+                pass
         if not client:
             raise
         said("refence failed:\n" + traceback.format_exc().rstrip())
@@ -3075,6 +3083,27 @@ def cmd_refence(args) -> int:
              f"the whole of it is in {said_log()}")
         return 0
     return 0 if code and client else code
+
+
+def not_restarted(saying: str, why: str) -> str:
+    """What the agent is told when the restart that was to put an answer
+    into effect did not happen: `saying` is what it would have been told
+    after it, and `why` is what stopped the restart.
+
+    The answer is written down by then and the request is gone, and the
+    agent that asked is still there, waiting. Said nothing, it waits for
+    good; told what it would have been told, it believes in a path it
+    cannot open. So it hears both halves: what was decided, and that none
+    of it holds until the tab restarts.
+    """
+    decided = (saying[len(RESTARTED):] if saying.startswith(RESTARTED)
+               else saying)
+    return ("sticky: your request was answered and the answer is written "
+            "down, but this tab could not be restarted, so nothing has "
+            "changed for you yet and what you had running still is. Why: "
+            + why.rstrip(". ") + ". It takes effect when the tab next "
+            "restarts (the user can do that with C-g B). What holds from "
+            "then on: " + decided)
 
 
 def move_tab(args) -> int:
@@ -3125,6 +3154,16 @@ def move_tab(args) -> int:
     project = resolve_project(tm, pane, args.project)
     command = launched_as(tm, pane, agent)
     again = bool(getattr(args, "again", False)) and want is not OFF
+
+    def refuse(why: str) -> int:
+        """Say why the tab does not move - and, where the move was to put
+        an answer into effect, say it to the agent that is waiting for
+        that answer too, in the box it is still sitting at."""
+        tell(tm, args.client, why)
+        if getattr(args, "say", None):
+            prefill(tm, pane, not_restarted(args.say, why), 0)
+        return 1
+
     if fenced_by(command) == want.name and not again:
         tell(tm, args.client, "this tab is already running on your machine"
              if want is OFF else "this tab is already in a namespace"
@@ -3206,8 +3245,7 @@ def move_tab(args) -> int:
     extra = list(getattr(args, "sandbox_arg", None) or [])
     why, _ = move_blocked(want, image, command, project, extra)
     if why:
-        tell(tm, args.client, why)
-        return 1
+        return refuse(why)
 
     session = tm.option(pane, "@sticky_session")
     # Which conversation to carry, from the three places that may know: what
@@ -3222,9 +3260,8 @@ def move_tab(args) -> int:
                                      "" if want is OFF
                                      else agent_home(agent.name))
     if not carried and not getattr(args, "anyway", False):
-        tell(tm, args.client, f"{problem}; --anyway moves it anyway and "
-                              f"starts a fresh conversation")
-        return 1
+        return refuse(f"{problem}; --anyway moves it anyway and starts a "
+                      f"fresh conversation")
 
     fresh = refence(resume_command({"command": command, "agent": agent.name,
                                     "session": session,
@@ -4055,7 +4092,7 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
 
 
 def image_words(project: str, image: str, items: list[dict],
-                checked: set) -> str:
+                checked: set, unbuilt: str = "") -> str:
     """What the ticks on a review would do to the image `project` runs
     in, which is `image` now: a sentence for under the warning, or "".
 
@@ -4071,6 +4108,11 @@ def image_words(project: str, image: str, items: list[dict],
     project that had an image of its own before gets that one back with
     the list it was left with: the package rows on the screen are the
     shared image's, so the list that comes back is spelled out here.
+
+    `unbuilt` names the engine `image` has not been built for, where that
+    is so: a project that branched off under podman has no image of its
+    own in docker's store, and a docker tab of it cannot restart on one.
+    Ticks that build it mend that, and ticks that do not are warned.
     """
     to, change, build = "", False, None
     for n, item in enumerate(items, 1):
@@ -4112,6 +4154,10 @@ def image_words(project: str, image: str, items: list[dict],
                    if is_project_image(image) else
                    "for every fenced tab on this machine that runs in it")
                 + ", which takes a few minutes.")
+    if unbuilt:
+        return (f"The {image_name(image)} this tab would restart on is not "
+                f"built for {unbuilt} yet. Tick the build as well (b), or "
+                f"the change is written down and the tab is not restarted.")
     return ""
 
 
@@ -4200,6 +4246,12 @@ def apply_items(project: str, items: list[dict], checked: set,
     return done
 
 
+# How the agent is told of an answer that restarted its tab. By name,
+# because a restart that then does not happen has to take it back off.
+RESTARTED = ("sticky: your access changed and this tab was restarted, so "
+             "anything you had running is stopped. ")
+
+
 def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
     """What to tell the agent about its request, in one line: what it has
     now, what was taken back, and what it asked for and did not get.
@@ -4253,8 +4305,7 @@ def outcome_text(done: dict, restarted: bool, linked_left: int = 0) -> str:
                      f"lead to {'was' if linked_left == 1 else 'were'} not "
                      f"approved; those links will not resolve.")
     if restarted:
-        return ("sticky: your access changed and this tab was restarted, "
-                "so anything you had running is stopped. " + " ".join(parts))
+        return RESTARTED + " ".join(parts)
     if done.get("net") or done.get("net_withdrawn"):
         return ("sticky: your access changed. " + " ".join(parts)
                 + " Nothing was restarted; what you had running still is.")
@@ -4551,7 +4602,12 @@ def cmd_grant(args) -> int:
                           if request.get("shm")), "")
         asked_own = any(request.get("own") for request in waiting)
         image = image_for(project)
+        # The engine this tab's image is not there for, if it is not: the
+        # tab runs in one it was started on, and would restart on this.
+        unbuilt = ""
         if boxed:
+            cli = fence_named(fence).cli
+            unbuilt = "" if image_built(image, cli) else cli
             items += shm_items(asked_shm)
             items += package_items(
                 asked_pkgs,
@@ -4645,7 +4701,7 @@ def cmd_grant(args) -> int:
                 # What a tick does to the image, and to which image, is
                 # said for the ticks as they are.
                 now=(lambda rows, ticks: image_words(project, image, rows,
-                                                     ticks))
+                                                     ticks, unbuilt))
                 if boxed else None)
         if answer == "":
             return 0

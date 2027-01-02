@@ -2718,6 +2718,91 @@ class TestTheAgentIsToldTheOutcome:
         assert "Not approved: /data, /runs." in text
         assert "nothing was restarted" in text
 
+    def test_a_restart_that_is_refused_is_said_to_the_agent_too(
+            self, sticky, box, tmp_path, monkeypatch):
+        cmds, told, typed = sticky.commands, [], []
+        project = str(tmp_path / "proj")
+        line = box.refence("claude", box.DOCKER, project, sticky.CLAUDE)
+
+        class FakeTmux:
+            socket = "s"
+
+            def __init__(self, socket):
+                pass
+
+            def pane_exists(self, pane):
+                return True
+
+            def option(self, pane, name):
+                return ""
+
+        monkeypatch.setattr(cmds, "Tmux", FakeTmux)
+        monkeypatch.setattr(cmds, "claude_pane", lambda tm, pane: pane)
+        monkeypatch.setattr(cmds, "agent_of", lambda tm, pane: sticky.CLAUDE)
+        monkeypatch.setattr(cmds, "resolve_project",
+                            lambda tm, pane, given: project)
+        monkeypatch.setattr(cmds, "launched_as", lambda tm, pane, agent: line)
+        monkeypatch.setattr(cmds, "tell",
+                            lambda tm, client, message: told.append(message))
+        monkeypatch.setattr(cmds, "prefill", lambda tm, pane, text, wait=9:
+                            typed.append((pane, text, wait)))
+        monkeypatch.setattr(cmds, "move_blocked", lambda *a: (
+            "img is not built for docker yet.", True))
+        saying = cmds.outcome_text(
+            {"granted": [("/data", False)], "withdrawn": [], "refused": [],
+             "problem": ""}, True)
+        args = argparse.Namespace(
+            socket="s", pane="%1", sandbox="docker", client="c",
+            project=None, again=True, say=saying)
+        assert cmds.move_tab(args) == 1
+        assert told == ["img is not built for docker yet."]
+        ((pane, text, wait),) = typed
+        # Into the box that is there now: nothing restarted to wait for.
+        assert pane == "%1" and wait == 0
+        assert "could not be restarted" in text
+        assert "Why: img is not built for docker yet. It takes effect " \
+               "when the tab next restarts" in text
+        assert "You can now reach: /data (read-only)." in text
+        assert "this tab was restarted" not in text
+        assert "anything you had running is stopped" not in text
+        # A conversation that would not carry over is the same refusal.
+        del typed[:]
+        monkeypatch.setattr(cmds, "move_blocked", lambda *a: ("", False))
+        monkeypatch.setattr(cmds, "carry_history",
+                            lambda *a: (False, "no transcript to carry"))
+        assert cmds.move_tab(args) == 1
+        assert "Why: no transcript to carry; --anyway" in typed[0][1]
+        # Without an answer to deliver, only you are told.
+        del typed[:]
+        args.say = None
+        assert cmds.move_tab(args) == 1 and not typed
+        # A fault of sticky's own on the way is said to the agent as well.
+        args.say = saying
+
+        def broken(args):
+            raise KeyError("agent")
+
+        monkeypatch.setattr(cmds, "move_tab", broken)
+        assert cmds.cmd_refence(args) == 0
+        assert "Why: KeyError: 'agent'." in typed[0][1]
+
+    def test_the_review_warns_of_an_image_not_built_for_this_engine(
+            self, sticky, box, tmp_path):
+        cmds = sticky.commands
+        project = str(tmp_path / "proj")
+        box.use_project_image(project)
+        tag = box.project_image(project)
+        items = box.package_items([], False, None, tag)
+        said = cmds.image_words(project, tag, items, set(), "docker")
+        assert said == (
+            "The project-specific environment image this tab would restart "
+            "on is not built for docker yet. Tick the build as well (b), "
+            "or the change is written down and the tab is not restarted.")
+        # A build that is ticked is what mends it, and is what is said.
+        said = cmds.image_words(project, tag, items, {1}, "docker")
+        assert said.startswith("What is ticked rebuilds the project-")
+        assert cmds.image_words(project, tag, items, set()) == ""
+
     def test_it_is_typed_into_the_box_and_not_sent(self, sticky):
         from sticky_chat.sidebar import prefill
         rule = "\u2500" * 40
