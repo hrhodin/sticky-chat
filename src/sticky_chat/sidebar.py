@@ -964,7 +964,7 @@ def build_frame(placed: list[dict], width: int, height: int,
     return frame
 
 
-def draw(frame: list[str], width: int):
+def draw(frame: list[str]):
     out = ["\x1b[?2026h", "\x1b[H"]
     for line in frame:
         out.append("\x1b[K")
@@ -1495,7 +1495,7 @@ def cmd_sidebar(args) -> int:
             if away:
                 last_sig = None                 # drawn again on arriving
             elif signature != last_sig:
-                draw(frame, width)
+                draw(frame)
                 last_sig = signature
                 if self_pane:
                     store.save_hits(self_pane, hits)

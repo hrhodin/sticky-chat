@@ -152,9 +152,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true",
                    help="go through every remembered tab, not just the last "
                         "set that was open")
-    p.add_argument("--last", action="store_true",
-                   help="the tabs that were open when sticky last stopped "
-                        "(what resume does anyway)")
+    # What resume does anyway, and nothing reads it: taken without a word
+    # so that a login item or an alias written when it was a choice still
+    # runs.
+    p.add_argument("--last", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--yes", "-y", action="store_true",
                    help="do not ask: for a login item")
     p.add_argument("--detach", action="store_true")
@@ -561,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                          f"Reopen them?", "y/n")
             if answer == "y":
                 return guarded(cmd_resume, argparse.Namespace(
-                    socket=socket, all=False, last=True, yes=True,
+                    socket=socket, all=False, yes=True,
                     detach=False, client=None))
     else:
         # No subcommand: this is an agent in the current directory, and

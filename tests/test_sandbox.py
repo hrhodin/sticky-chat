@@ -2243,32 +2243,16 @@ class TestTheImageMatchesTheHost:
 
 class TestAFencedAgentAsksForMore:
 
-    def test_the_home_is_given_the_script_and_the_note(self, box, tmp_path):
-        home = tmp_path / "claude"
-        home.mkdir()
-        (home / ".claude").mkdir()
-        (home / ".claude" / "CLAUDE.md").write_text("my own rule\n")
-        box.equip_home(str(home))
-        box.equip_home(str(home))
-        script = home / "bin" / "sticky-request"
-        assert os.access(script, os.X_OK)
-        note = (home / ".claude" / "CLAUDE.md").read_text()
-        assert note.startswith("my own rule"), "what was there is kept"
-        assert note.count(box.BRIEF_START) == 1, "and the block is not doubled"
-        assert "~/bin/sticky-request" in note
-
-    def test_codex_is_told_in_its_own_file(self, box, tmp_path):
-        home = tmp_path / "codex"
-        home.mkdir()
-        box.equip_home(str(home))
-        assert "sticky-request" in (home / ".codex" / "AGENTS.md").read_text()
+    def script(self, box):
+        """The asking script, where a fence mounts it from."""
+        box.tool_args(box.DOCKER, "claude")
+        return os.path.join(box.tools_dir(), "sticky-request")
 
     def test_the_script_writes_a_request_a_tab_can_read(self, box, tmp_path):
         home, project = tmp_path / "claude", tmp_path / "proj"
         home.mkdir(), (project / "sub").mkdir(parents=True)
-        box.equip_home(str(home))
         done = subprocess.run(
-            ["sh", str(home / "bin" / "sticky-request"), "/vol/in",
+            ["sh", self.script(box), "/vol/in",
              "--write", "/vol/out", "/vol/log", "--read", "/vol/ref",
              "--why", "the", "dataset"],
             cwd=project / "sub", env={**os.environ, "HOME": str(home)},
@@ -2287,9 +2271,8 @@ class TestAFencedAgentAsksForMore:
     def test_a_relative_path_is_not_a_request(self, box, tmp_path):
         home = tmp_path / "claude"
         home.mkdir()
-        box.equip_home(str(home))
         done = subprocess.run(
-            ["sh", str(home / "bin" / "sticky-request"), "data"],
+            ["sh", self.script(box), "data"],
             env={**os.environ, "HOME": str(home)}, capture_output=True,
             text=True)
         assert done.returncode == 2
@@ -2603,7 +2586,8 @@ class TestTheHostDoesNotTrustAFencedHome:
         home, mine = tmp_path / "claude", tmp_path / "mine"
         home.mkdir(), mine.mkdir()
         os.symlink(mine, home / "bin")
-        box.equip_home(str(home))
+        assert not box.write_inside(
+            str(home), str(home / "bin" / "sticky-request"), "ours\n")
         assert not (mine / "sticky-request").exists()
 
     def test_nor_over_a_file_the_name_points_at(self, box, tmp_path):
@@ -2612,7 +2596,9 @@ class TestTheHostDoesNotTrustAFencedHome:
         rc.write_text("mine\n")
         os.symlink(rc, home / "bin" / "sticky-request")
         os.symlink(rc, home / ".claude" / "CLAUDE.md")
-        box.equip_home(str(home))
+        for name in ("bin/sticky-request", ".claude/CLAUDE.md"):
+            assert not box.write_inside(str(home), str(home / name),
+                                        "ours\n")
         assert rc.read_text() == "mine\n"
 
     def test_requests_are_not_read_from_somewhere_else(self, box, tmp_path):
@@ -3177,9 +3163,10 @@ class TestTheNetworkIsFencedToo:
     def test_a_request_names_hosts_and_repositories(self, box, tmp_path):
         home, project = tmp_path / "claude", tmp_path / "proj"
         home.mkdir(), project.mkdir()
-        box.equip_home(str(home))
+        box.tool_args(box.DOCKER, "claude")
         done = subprocess.run(
-            ["sh", str(home / "bin" / "sticky-request"), "--net", "PyPI.org",
+            ["sh", os.path.join(box.tools_dir(), "sticky-request"),
+             "--net", "PyPI.org",
              "--repo", "github.com/Owner/Name.git", "--repo-write",
              "https://gitlab.com/g/p", "--net", "not a host",
              "--why", "to", "install"],
@@ -3742,7 +3729,7 @@ class TestTheJobsOfATab:
         (request,) = box.requests_for(home, project)
         assert request["pkgs"] == ["cmake", "libssl-dev"]
         assert "--pkg) shift" in box.REQUEST_SCRIPT
-        assert "--pkg cmake" in box.BRIEF
+        assert "--pkg cmake" in box.brief("sticky-request")
 
     def test_what_was_approved_is_what_the_build_is_given(
             self, sticky, box, tmp_path, monkeypatch):
@@ -4251,7 +4238,7 @@ class TestTheJobsOfATab:
         assert held["held"] and held["group"] == "memory: set now"
         done = sticky.commands.apply_items("/proj", [held], set())
         assert done["shm"] == "default"
-        assert "--shm 32g" in box.BRIEF
+        assert "--shm 32g" in box.brief("sticky-request")
 
     def test_the_keys_ask_first(self):
         from sticky_chat import config
@@ -4636,9 +4623,10 @@ class TestAProjectWithAnImageOfItsOwn:
         assert not second["own"] and second["pkgs"] == ["cmake"]
         assert '--own-image) list="${list}own\timage' in box.REQUEST_SCRIPT
         assert "[--own-image]" in box.REQUEST_SCRIPT
-        assert "--own-image" in box.BRIEF
-        assert "shared environment image" in box.BRIEF
-        assert "project-specific environment image" in box.BRIEF
+        note = box.brief("sticky-request")
+        assert "--own-image" in note
+        assert "shared environment image" in note
+        assert "project-specific environment image" in note
         text = sticky.commands.outcome_text(
             {**self.answer(own="project"), "granted": [], "withdrawn": [],
              "refused": []}, True)

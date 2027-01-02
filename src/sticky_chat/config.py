@@ -307,9 +307,6 @@ bind c run-shell -b '@BIN@ new --ask --socket "#{socket_path}" --client "#{clien
 # table keeps eating the lines above it. Off by default because a panned
 # window is drawn wrong in other ways; this is how you take that trade.
 bind C run-shell -b '@BIN@ new --ask --virtual-rows @ROWS@ --socket "#{socket_path}" --client "#{client_name}" --from "#{pane_id}"'
-# A tab with no agent in it: a shell, for reading a log, a test run or a
-# diff. `c` inherits the agent of the tab you are in, which is right nearly
-# always and never when what you want is a prompt of your own.
 # o for open: the same prompt again, listing the tabs sticky remembers
 # instead of asking for a project - the way back into a conversation you
 # closed, without leaving the session to run `resume` in a shell. A tab that
@@ -344,7 +341,7 @@ bind B run-shell -b '@BIN@ refence --check --sandbox default --socket "#{socket_
 bind b run-shell -b '@BIN@ refence --check --sandbox off --socket "#{socket_path}" --pane "#{pane_id}" --client "#{client_name}"'
 # G for grant: a fenced agent that needs one more folder - the dataset on
 # the shared drive, the checkout next door - gets it without the tab closing.
-# If the agent has asked for one (`~/bin/sticky-request` inside the fence,
+# If the agent has asked for one (`sticky-request` inside the fence,
 # shown at the foot of the sidebar) this answers it with one key; otherwise
 # it asks for a path, read-only. Either way the path goes on the project's
 # list and the tab restarts behind the same fence with the conversation

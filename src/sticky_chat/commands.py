@@ -1323,7 +1323,7 @@ def resume_command(record: dict, agent: Agent | None = None) -> str:
     return command
 
 
-def open_tab(tm: Tmux, record: dict, command: str, client: str | None) -> str:
+def open_tab(tm: Tmux, record: dict, command: str) -> str:
     """Put a remembered tab back on screen. Empty string if it would not start."""
     project = record.get("project") or os.getcwd()
     if not os.path.isdir(project):
@@ -1393,7 +1393,7 @@ def reopen_tab(tm: Tmux, record: dict, client: str | None) -> tuple[str, str]:
     agent = agent_named(record.get("agent"))
     command = follow_project(resume_command(record, agent),
                              record.get("project") or "")
-    left = open_tab(tm, record, command, client)
+    left = open_tab(tm, record, command)
     if left or not agent.can_resume:
         return left, ""
     # What comes off the line is the id as it appears *there*, which for a
@@ -1402,7 +1402,7 @@ def reopen_tab(tm: Tmux, record: dict, client: str | None) -> tuple[str, str]:
     fresh = " ".join(w for w in command.split()
                      if w not in agent.resume_flags
                      and (not asked or w != asked))
-    left = open_tab(tm, record, fresh, client)
+    left = open_tab(tm, record, fresh)
     return left, ("that conversation is gone, started a new one" if left
                   else "")
 
@@ -1749,7 +1749,7 @@ def tab_name(record: dict) -> str:
             or "?")
 
 
-def comes_back(record: dict, agent: Agent, command: str) -> str:
+def comes_back(agent: Agent, command: str) -> str:
     """What reopening this tab brings back, for the picker's last column.
 
     Three answers, and `resume_command` has already chosen between them: a
@@ -1784,7 +1784,7 @@ def tab_row(number: int, record: dict) -> str:
     command = resume_command(record, agent)
     return (f"{number:>3}  {column(tab_name(record), 22)}  "
             f"{column(agent.name, 7)} {ago(record.get('last_seen', 0)):>8}  "
-            f"{DIM}{comes_back(record, agent, command)}{RESET}")
+            f"{DIM}{comes_back(agent, command)}{RESET}")
 
 
 def reopenable(tm: Tmux) -> list[dict]:
@@ -5103,9 +5103,10 @@ def cmd_start(args) -> int:
         # running it, and the agent will not open it twice.
         #
         # Unless a profile was named. `C-g c` means "another one like this",
-        # and inheriting the command line is how it keeps the flags; `C-g T`
-        # means "a shell, not whatever I am in", and inheriting there gave a
-        # tab that said `shell` and ran the agent it was opened beside.
+        # and inheriting the command line is how it keeps the flags; an
+        # agent named at the prompt means "that one, not whatever I am in",
+        # and inheriting there gave a tab that said `shell` and ran the
+        # agent it was opened beside.
         inherited = without_session(
             launched_as(tm, claude_pane(tm, source) or source, agent), agent)
     if inherited:

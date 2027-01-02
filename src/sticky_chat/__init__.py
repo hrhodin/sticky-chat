@@ -293,7 +293,6 @@ from .sidebar import (
 )
 from .store import (
     RUN_GAP,
-    SESSION_FLAGS,
     STATE_HOME,
     Store,
     agent_of,

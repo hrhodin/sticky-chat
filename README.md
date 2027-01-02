@@ -1140,14 +1140,15 @@ project and the same tab after `resume` have it too. `--allow-read PATH` and
 `--allow-write PATH` on `start` and `new` are the same grant said at the
 door.
 
-**The agent can ask.** A fenced agent finds a `sticky-request` command in
-its home and a note saying what it is for, so on meeting a missing drive it
+**The agent can ask.** A fenced agent finds a `sticky-request` command on
+its PATH (at `/sticky/sticky-request` in a `bwrap` tab) and a note saying
+what it is for, so on meeting a missing drive it
 asks instead of telling you to start it somewhere else. Everything in one
 command, because each answer restarts the tab:
 
 ```sh
 # inside the fence
-~/bin/sticky-request /vol/data/exp-7 /vol/envs/tea --write /vol/runs --why training data, the env, and checkpoints
+sticky-request /vol/data/exp-7 /vol/envs/tea --write /vol/runs --why training data, the env, and checkpoints
 ```
 
 Nothing is granted by asking. The review opens by itself in the tab the

@@ -475,7 +475,7 @@ class TestReopeningOneRememberedTab:
         """Run the whole subcommand; returns what `open_tab` was handed."""
         opened = []
         monkeypatch.setattr(sticky.commands, "open_tab",
-                            lambda tm, record, command, client:
+                            lambda tm, record, command:
                             opened.append((record, command)) or "%9")
         monkeypatch.setattr(sticky.commands, "Tmux", lambda socket: tm)
         self.answers(sticky, monkeypatch, *replies)
@@ -2494,7 +2494,7 @@ class TestTheLastRunOfTabs:
 
         monkeypatch.setattr(sticky.commands, "ask", ask)
         monkeypatch.setattr(sticky.commands, "open_tab",
-                            lambda tm, record, command, client:
+                            lambda tm, record, command:
                             opened.append(record["name"]) or "%9")
         monkeypatch.setattr(sticky.commands, "Tmux", lambda socket: tm)
         args = argparse.Namespace(socket=None, client=None, detach=True,

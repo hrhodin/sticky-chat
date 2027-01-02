@@ -181,8 +181,7 @@ def note_candidates(visible: list[str], note: dict, hint: int,
                 continue
             ratio = matcher.ratio()
             if ratio >= FUZZY_THRESHOLD:
-                fuzzy.append({"row": i, "match": "fuzzy", "score": ratio,
-                              "ratio": round(ratio, 3)})
+                fuzzy.append({"row": i, "match": "fuzzy", "score": ratio})
         if fuzzy:
             fuzzy.sort(key=lambda c: (-c["score"], abs(c["row"] - hint)))
             return fuzzy

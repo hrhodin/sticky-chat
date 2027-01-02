@@ -20,9 +20,6 @@ from .util import STATE_HOME, die
 # -------------------------------------------------------------------- store
 
 
-SESSION_FLAGS = CLAUDE.session_flags      # the default profile's, for callers
-
-
 def names_a_session(command: str, agent: Agent = CLAUDE) -> bool:
     """True when the command line already says which conversation to open."""
     return any(word in agent.session_flags

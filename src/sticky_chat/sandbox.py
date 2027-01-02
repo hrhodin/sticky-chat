@@ -2154,7 +2154,8 @@ def grant_args(fence: Fence, grants: list[tuple[str, bool]]) -> list[str]:
 # How a fenced agent asks for more. It cannot run `sticky-chat grant` - there
 # is no tmux in there and no sticky - but its home is a directory of ours on
 # the host, so a file it writes there is a file the sidebar can read. The
-# agent runs `~/bin/sticky-request PATH`, the sidebar shows what was asked,
+# agent runs `sticky-request PATH` (on the PATH in a container, under
+# `/sticky` in a namespace: see `tool_args`), the sidebar shows what was asked,
 # and `C-g G` is where you say yes or no. Nothing is granted by asking: the
 # request is a note, and the answer is still a key somebody pressed.
 REQUESTS = ".sticky-requests"
@@ -2297,14 +2298,12 @@ device" there, ask for more, in m or g:
 """
 
 
-# In a namespace the script is in the agent's home; in a container it is on
-# the PATH.
-BRIEF = brief("~/bin/sticky-request")
-
-# Where a container has the asking script and Claude Code's note: outside
-# the agent's home, mounted read-only from files only the host writes. The
-# second is the path Claude Code reads a machine-wide note from, before the
-# user's own and whether or not the user's exists.
+# Where the asking script and Claude Code's note are: outside the agent's
+# home, mounted read-only from files only the host writes. A namespace has
+# the whole tools directory at the first; a container has the script on its
+# PATH, at the second, and the note at the third, which is the path Claude
+# Code reads a machine-wide note from, before the user's own and whether or
+# not the user's exists.
 BWRAP_TOOLS = "/sticky"
 TOOL_SCRIPT = "/usr/local/bin/sticky-request"
 TOOL_BRIEF = "/etc/claude-code/CLAUDE.md"
@@ -2373,43 +2372,6 @@ def tool_args(fence: Fence, agent_name: str) -> list[str]:
         args += ["-v", f"{tools}/brief.md:{CONTAINER_HOME}/"
                        f"{BRIEF_FILES[agent_name]}{ro}"]
     return args
-
-
-def equip_home(home: str) -> None:
-    """Put the asking script, and the note that says it exists, in the home
-    of an agent fenced by a namespace. A container gets both from outside
-    its home instead: see `tool_args`.
-
-    Written by the host into a directory the agent arranges, so neither
-    file is written through a link: see `stays_in`.
-
-    The script is ours and is rewritten every time, so a fix to it reaches a
-    home made last month. The note is a marked block in a file that may hold
-    the user's own instructions: the block is replaced, and nothing outside
-    it is touched. Without the note the script is a thing no agent knows to
-    run - what one does on finding a drive missing is report that it cannot
-    do the job from here.
-    """
-    write_inside(home, os.path.join(home, "bin", "sticky-request"),
-                 REQUEST_SCRIPT, 0o755)
-    name = BRIEF_FILES.get(os.path.basename(home.rstrip("/")))
-    if not name:
-        return
-    path = os.path.join(home, name)
-    if not stays_in(home, path):
-        return
-    try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
-    except OSError:
-        text = ""
-    if BRIEF_START in text and BRIEF_END in text:
-        head, _, rest = text.partition(BRIEF_START)
-        fresh = head + BRIEF.rstrip("\n") + rest.partition(BRIEF_END)[2]
-    else:
-        fresh = (text.rstrip("\n") + "\n\n" if text.strip() else "") + BRIEF
-    if fresh != text:
-        write_inside(home, path, fresh)
 
 
 # What a request may hold. An agent writes these, so each is a bound on how

@@ -1524,8 +1524,11 @@ behind (`--again`), which is what respawns the pane and resumes the
 conversation. Checked live against docker: absent, granted, readable and not
 writable, revoked, absent.
 
-**Requests.** `equip_home` (from `make_home`) writes `bin/sticky-request`
-and a marked block in the agent's instructions file into the fenced home.
+**Requests.** `tool_args` writes `sticky-request` and the note that tells
+the agent about it (`brief()`) into `~/.sticky/sandbox/tools` and mounts
+them read-only: the script on a container's PATH and under `/sticky` in a
+namespace, the note where the agent reads standing instructions. Nothing of
+either is written into the fenced home.
 The script takes any number of paths (`--write`/`--read` switch the mode for
 those after, `--why` the rest) and drops `cwd / why / mode<TAB>path...` in
 `<home>/.sticky-requests/`; `requests_for(home, project)` reads the ones made
@@ -1553,7 +1556,7 @@ from inside, opened by itself, a sentence refused, `y`, restarted, told.
 
 **Not trusting a fenced home.** The agent's home is a host directory the
 agent arranges, and the host reads and writes in it: `stays_in` and
-`write_inside` are asked first by `equip_home`, `requests_for` and
+`write_inside` are asked first by `requests_for`, `sign_home` and
 `carry_history`; request text goes through `plain`; a grant stores its
 realpath and mounts that (`granted_rows`), so a swapped name is not followed
 at the next restart.
