@@ -3966,10 +3966,54 @@ def numbers_in(text: str, top: int) -> set[int] | None:
     return {n for n in found if 1 <= n <= top}
 
 
+def shared_folder(items: list[dict], checked: set) -> tuple[str, list[int]]:
+    """A folder that would stand for two or more of the path rows that are
+    not held yet - asked for, or where links lead, ticked or not - and the
+    numbers of the rows it would replace. Empty when there is nothing
+    worth offering.
+
+    A tree of links asks for its ends one by one - a dataset, its cache,
+    three checkpoints - and each is a row to read and a mount to keep. Where
+    they sit under one folder, that folder says the same in one line. The
+    common folder of all of them is offered when it is a real place of its
+    own; failing that, the folder most of them are directly in. Never a
+    home directory or anything above one, and never the top two levels of
+    the disk: those are not a consolidation, they are the machine.
+    """
+    rows = [(n, item["label"]) for n, item in enumerate(items, 1)
+            if not item.get("kind") and not item["held"]
+            and not item["missing"] and os.path.isabs(item["label"])]
+    if len(rows) < 2:
+        return "", []
+    home = os.path.expanduser("~")
+
+    def fit(folder: str) -> bool:
+        return (len(folder.strip("/").split("/")) >= 2
+                and not (home + "/").startswith(folder.rstrip("/") + "/"))
+
+    def under(folder: str) -> list[int]:
+        return [n for n, path in rows
+                if path == folder or path.startswith(folder + "/")]
+
+    common = os.path.commonpath([path for _, path in rows])
+    if any(path == common for _, path in rows):
+        common = os.path.dirname(common)
+    if fit(common):
+        return common, under(common)
+    parents: dict[str, int] = {}
+    for _, path in rows:
+        parent = os.path.dirname(path)
+        parents[parent] = parents.get(parent, 0) + 1
+    best = max(parents, key=lambda parent: (parents[parent], len(parent)))
+    if parents[best] >= 2 and fit(best):
+        return best, under(best)
+    return "", []
+
+
 def checklist(title: str, why: str, items: list[dict], warning: str = "",
               short_warning: str = "", asked: bool = False,
               add=None, stopped: bool = False,
-              calm: str = "", now=None) -> tuple[str, set]:
+              calm: str = "", now=None, widen=None) -> tuple[str, set]:
     """Show numbered rows with boxes and take one answer: `y`, `a`, `r`,
     `n`, or "" for later - and the numbers ticked when it was given.
 
@@ -4075,6 +4119,11 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
                         "range")
         if add:
             keys.append("  p  add a path")
+        folder, inside = shared_folder(items, checked) if widen else ("", [])
+        if folder:
+            keys.append(f"  c  one folder instead of {len(inside)} rows: "
+                        f"{truncate(folder, max(20, width - 44))}  "
+                        f"{DIM}(you can edit it){RESET}")
         if build:
             keys.append(f"  b  tick or untick: {items[build - 1]['label']} "
                         f"(row {build})")
@@ -4121,6 +4170,44 @@ def checklist(title: str, why: str, items: list[dict], warning: str = "",
             continue
         if own and typed == ("s" if back else "o"):
             checked ^= {own}
+            continue
+        if typed == "c" and folder:
+            # The folder is a suggestion: it comes filled in, to be made
+            # deeper or shallower, and what it then covers is what is
+            # unticked - not what the suggestion would have covered.
+            print("\n  One folder in place of the rows under it. Edit it "
+                  "to take in more or less.  (Esc cancels)\n")
+            outcome, chosen = prompt_line("  folder> ", folder,
+                                          complete=complete_path)
+            chosen = os.path.abspath(os.path.expanduser(chosen.strip())) \
+                if outcome == "save" and chosen.strip() else ""
+            if not chosen:
+                continue
+            covered = [n for n, item in enumerate(items, 1)
+                       if not item.get("kind") and not item["held"]
+                       and (item["label"] == chosen
+                            or item["label"].startswith(chosen + "/"))]
+            writes = any(items[n - 1]["write"] for n in covered)
+            outcome, mode = prompt_line(
+                "  write too? " + ("Y/n> " if writes else "y/N> "), "")
+            said_mode = mode.strip().lower()
+            write = outcome == "save" and (
+                said_mode.startswith("y") or (writes and not said_mode))
+            fresh = [item for item in widen(chosen, write) or []
+                     if not any(item["label"] == old["label"]
+                                and item["write"] == old["write"]
+                                for old in items)]
+            if not any(item["label"] == chosen and not item["missing"]
+                       for item in fresh):
+                note = f"{truncate(chosen, 40)} could not be added"
+                continue
+            for item in fresh:
+                items.append(item)
+                if item["on"]:
+                    checked.add(len(items))
+            checked -= set(covered)
+            note = (f"{len(covered)} row{'s' if len(covered) != 1 else ''} "
+                    f"unticked: {truncate(chosen, 40)} covers them")
             continue
         if typed == "p" and add:
             for item in add() or []:
@@ -4754,6 +4841,8 @@ def cmd_grant(args) -> int:
                 "A change to paths restarts this tab and stops what the "
                 "agent started in it." + running if fenced else "",
                 asked=bool(waiting), add=typed_path,
+                widen=lambda path, write: plan_items(grant_plan(
+                    [(path, write)], progress=counting)),
                 stopped=plan["stopped"],
                 calm=("What is ticked now does not restart the tab, and "
                       "nothing running in it is stopped"

@@ -1183,6 +1183,7 @@ Ten rows at a time, fewer in a short pane; `m` shows the next.
 | `a` | tick everything and apply |
 | `r` | apply, with what is new read-only |
 | `p` | add a path of your own to the list |
+| `c` | one folder in place of the rows under it: shown when two or more paths not granted yet share a folder, which comes filled in for you to make deeper or shallower |
 | `n`, `q`, Esc | change nothing; a waiting request is dropped |
 | Enter | nothing yet; it stays waiting |
 

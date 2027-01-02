@@ -4157,6 +4157,66 @@ class TestTheJobsOfATab:
         assert "held to the hosts" in box.fence_notes()[0]
         assert box.fence_notes()[1:] == box.FENCE_NOTES[1:]
 
+    def test_rows_under_one_folder_can_be_granted_as_that_folder(
+            self, sticky, monkeypatch, capsys):
+        cmds = sticky.commands
+        monkeypatch.setattr(cmds.os.path, "expanduser", lambda path:
+                            path.replace("~", "/home/me"))
+
+        def row(label, write=False, **more):
+            return {"group": "g", "mode": "m", "note": "", "write": write,
+                    "held": False, "missing": False, "on": False,
+                    "label": label, **more}
+
+        items = [row("/data/sets/lra/a", on=True),
+                 row("/data/sets/lra/b", write=True),
+                 row("/data/sets/cache"),
+                 row("/data/sets/old", held=True, on=True),
+                 row("github.com", kind="host")]
+        # The folder all of them are in, and not the held or network rows.
+        assert cmds.shared_folder(items, {1}) == ("/data/sets", [1, 2, 3])
+        # One row is nothing to consolidate; a home, or the top of the
+        # disk, is not offered; the folder most rows are in is.
+        assert cmds.shared_folder(items[:1], {1}) == ("", [])
+        assert cmds.shared_folder(
+            [row("/home/me/a"), row("/home/me/b")], set()) == ("", [])
+        assert cmds.shared_folder(
+            [row("/x/a"), row("/y/b")], set()) == ("", [])
+        assert cmds.shared_folder(
+            [row("/p/q/a"), row("/p/q/b"), row("/z/w/c")], set()) == (
+                "/p/q", [1, 2])
+
+        asked = []
+
+        def widen(path, write):
+            asked.append((path, write))
+            return [row(path, write=write, on=True)]
+
+        def answer(*typed):
+            typed = list(typed)
+            monkeypatch.setattr(
+                cmds, "prompt_line", lambda prompt, initial="", **kw:
+                ("save", typed.pop(0) or initial))
+            got = [dict(i) for i in items]
+            _, checked = cmds.checklist("t", "", got, widen=widen)
+            return got, checked
+
+        # Offered on the screen; taken as suggested, it is one new row,
+        # ticked, with write because a row under it wanted write, and the
+        # rows it covers are unticked.
+        got, checked = answer("c", "", "", "y")
+        out = capsys.readouterr().out
+        assert "one folder instead of 3 rows: /data/sets" in out
+        assert asked == [("/data/sets", True)]
+        assert got[-1]["label"] == "/data/sets" and checked == {4, 6}
+        # Edited to a subfolder, it covers only what is under that.
+        asked.clear()
+        got, checked = answer("c", "/data/sets/lra", "n", "y")
+        assert asked == [("/data/sets/lra", False)]
+        assert checked == {4, 6}
+        got, checked = answer("1", "c", "/data/sets/lra", "n", "3", "y")
+        assert checked == {3, 4, 6}
+
     def test_a_build_is_not_closed_by_a_click(self, sticky, monkeypatch):
         cmds = sticky.commands
         set_to = []
