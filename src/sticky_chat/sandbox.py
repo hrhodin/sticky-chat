@@ -2926,6 +2926,13 @@ def net_target(mode: str, text: str):
     return ("repo", f"{host}/{repo}", mode == "repow")
 
 
+# What the two stronger kinds of push let through, in the words of the
+# review - and of the list shown before a tab moves in, which says them of
+# the same entries.
+PUSH_REF_NOTE = "(any change to it)"
+PUSH_ALL_NOTE = "(force, delete, tags: everything)"
+
+
 def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
     """A gate's list as rows for the checklist: what it lets through now,
     ticked; what was asked for, ticked; and what was tried and turned away
@@ -2942,8 +2949,8 @@ def net_items(key: str, asked: list | tuple = ()) -> list[dict]:
                 "note": {"repo": "(new branches, and its own)" if write
                          else "",
                          "ref": f"(held: would {action} it)" if action
-                         else "(any change to it)",
-                         "all": "(force, delete, tags: everything)"}.get(
+                         else PUSH_REF_NOTE,
+                         "all": PUSH_ALL_NOTE}.get(
                              kind, ""),
                 "on": on, "write": write, "held": held, "missing": False}
 
@@ -2995,12 +3002,19 @@ def reach(fence: Fence, project: str, agent_name: str,
     project, the agent's home, the project's grants, the gate's list - and
     writing nothing: a list that does not exist yet is shown as what it
     would be started with.
+
+    All of it, or it is not a list to say yes to: a repository's entry is
+    shown with the refs it may change and whether it may force and delete,
+    the environment a namespace inherits is said to be the whole of it, and
+    what is kept out is said apart from what was granted - which may be
+    another project, or a network drive.
     """
     rows = [("folders", os.path.abspath(project), "read and write"),
             ("folders", "a home of its own, not yours",
              "kept in " + agent_home(agent_name).replace(
                  os.path.expanduser("~"), "~", 1))]
-    for path, write, _ in granted_rows(project):
+    grants = granted_rows(project)
+    for path, write, _ in grants:
         rows.append(("folders", path,
                      "read and write" if write else "read only"))
     if shm_size(fence):
@@ -3029,9 +3043,15 @@ def reach(fence: Fence, project: str, agent_name: str,
         for host in held["hosts"]:
             rows.append(("network", host, "connect"))
         for repo in held["repos"]:
-            rows.append(("network", f"{repo['host']}/{repo['path']}",
-                         "git fetch and push" if repo.get("write")
-                         else "git fetch"))
+            name = f"{repo['host']}/{repo['path']}"
+            rows.append(("network", name, "git fetch and push"
+                         if repo.get("write") else "git fetch"))
+            for ref in repo.get("refs") or []:
+                rows.append(("network", f"{name}:{ref}",
+                             f"git push ref {PUSH_REF_NOTE}"))
+            if repo.get("all"):
+                rows.append(("network", name,
+                             f"git push any {PUSH_ALL_NOTE}"))
         if not held["hosts"] and not held["repos"]:
             rows.append(("network", "nothing", ""))
         rows.append(("network", "everything else", "refused"))
@@ -3043,12 +3063,20 @@ def reach(fence: Fence, project: str, agent_name: str,
     note = gpu_note(fence) if fence.cli or fence is BWRAP else ""
     if note:
         rows.append(("GPU", note, ""))
-    for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-                 "ANTHROPIC_AUTH_TOKEN"):
-        if os.environ.get(name):
-            rows.append(("passed in", name, "from your environment"))
+    if fence is BWRAP:
+        # A namespace is started with the environment the tab has, and
+        # nothing is taken out of it but the SSH agent's socket.
+        rows.append(("passed in", "the tab's whole environment",
+                     "every variable in it, keys and tokens too"))
+    else:
+        # The names `container_command` passes on, where they are set.
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                     "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
+            if os.environ.get(name):
+                rows.append(("passed in", name, "from your environment"))
     rows.append(("not", "the rest of your home, other projects, network "
-                        "drives", ""))
+                        "drives" + (" - apart from what is granted above"
+                                    if grants else ""), ""))
     rows.append(("not", "programs running on this machine", ""))
     # What is kept out goes last, all of it: a row of what is let in that
     # came after one of these would read as kept out too - a GPU that is

@@ -3549,6 +3549,61 @@ class TestTheJobsOfATab:
         assert [what for head, what, _ in rows if head == "network"] == [
             "everything"]
 
+    def test_the_list_of_what_is_reached_leaves_nothing_out(
+            self, sticky, box, tmp_path, monkeypatch):
+        import json
+        project = str(tmp_path / "proj")
+        os.makedirs(project)
+        monkeypatch.setattr(box, "net_on", lambda: True)
+        monkeypatch.setattr(box, "gpu_note", lambda fence: "")
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                     "ANTHROPIC_AUTH_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid")
+
+        def under(fence, head):
+            return [(what, how) for h, what, how in
+                    box.reach(fence, project, "claude") if h == head]
+
+        # A container is given what is named on its command line.
+        assert under(box.DOCKER, "passed in") == [
+            ("ANTHROPIC_BASE_URL", "from your environment")]
+        assert " -e ANTHROPIC_BASE_URL " in box.refence(
+            "claude", box.DOCKER, project, sticky.CLAUDE)
+        # A namespace inherits all of it, and that is what is said.
+        assert under(box.BWRAP, "passed in") == [
+            ("the tab's whole environment",
+             "every variable in it, keys and tokens too")]
+        # A repository is shown with what its entry really permits.
+        allow = box.net_files(box.net_key(project, "claude"))[0]
+        os.makedirs(os.path.dirname(allow), exist_ok=True)
+        with open(allow, "w", encoding="utf-8") as fh:
+            json.dump({"hosts": [], "repos": [
+                {"host": "github.com", "path": "a/plain", "write": True},
+                {"host": "github.com", "path": "a/strong", "write": True,
+                 "refs": ["refs/heads/main"], "all": True}]}, fh)
+        network = under(box.DOCKER, "network")
+        assert ("github.com/a/plain", "git fetch and push") in network
+        assert ("github.com/a/strong:refs/heads/main",
+                "git push ref (any change to it)") in network
+        assert ("github.com/a/strong",
+                "git push any (force, delete, tags: everything)") in network
+        assert len([1 for what, _ in network if "a/plain" in what]) == 1
+        # The same words the review has for those rows.
+        notes = {item["kind"]: f"git {item['mode']} {item['note']}"
+                 for item in box.net_items(box.net_key(project, "claude"))}
+        assert (notes["ref"], notes["all"]) == (
+            "git push ref (any change to it)",
+            "git push any (force, delete, tags: everything)")
+        # What is kept out is said apart from a grant, which may be one
+        # of the things named there.
+        assert ("the rest of your home, other projects, network drives",
+                "") in under(box.DOCKER, "not")
+        box.grant(project, str(tmp_path))
+        assert ("the rest of your home, other projects, network drives - "
+                "apart from what is granted above",
+                "") in under(box.DOCKER, "not")
+
     def test_what_the_box_may_reach_is_printed_under_its_headings(
             self, sticky, box, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(box, "net_on", lambda: True)
